@@ -57,6 +57,10 @@ class Preparer:
                 self.focus = focus
                 self.change.notify_all()
 
+    def wake(self) -> None:
+        with self.change:
+            self.change.notify_all()
+
     def retry(self, doc: str) -> None:
         """Forget what went wrong, after the engine was changed or the student asks to try again."""
         with self.change:
@@ -112,30 +116,60 @@ class Preparer:
         if not self.store.document(doc):
             self.store.remove(doc)
 
-    def _explain_next(self) -> bool:
+    def _first_missing(self, doc: str, mode: str) -> int | None:
+        """The first page of the chosen range with no lecture stored yet."""
+        row = self.store.document(doc)
+        if not row:
+            return None
+        return next((p for p in range(row["first"], row["last"] + 1)
+                     if not self.store.lecture(doc, p, mode)), None)
+
+    def _next_job(self) -> tuple[str, int, str] | None:
+        """What to explain next: the watched pages first, then whole-lecture builds."""
         focus = self.focus
-        if not focus or focus.doc in self.trouble:
+        if focus and focus.doc not in self.trouble:
+            page = next((p for p in self._wanted(focus)
+                         if not self.store.lecture(focus.doc, p, focus.mode)), None)
+            if page is not None:
+                return focus.doc, page, focus.mode
+        for doc, mode in self.store.builds():
+            if doc in self.trouble:
+                continue
+            page = self._first_missing(doc, mode)
+            if page is not None:
+                return doc, page, mode
+            # Every page is explained. The build is only done once its recordings
+            # are stored too, so a finished build can be watched at any time.
+            if self.voice_trouble or not self._audio_missing(doc, mode):
+                self.store.stop_build(doc)
+        return None
+
+    def _audio_missing(self, doc: str, mode: str) -> bool:
+        return any(not self.store.audio(doc, voice.key(step.narration)).exists()
+                   for _, page in self.store.lectures(doc, mode) for step in page.steps)
+
+    def _explain_next(self) -> bool:
+        job = self._next_job()
+        if job is None:
             return False
-        page = next((p for p in self._wanted(focus) if not self.store.lecture(focus.doc, p, focus.mode)), None)
-        if page is None:
-            return False
+        doc, page, mode = job
         try:
-            self._explain(focus.doc, page, focus.mode)
+            self._explain(doc, page, mode)
         except Exception as exc:
-            if not self.store.document(focus.doc):
+            if not self.store.document(doc):
                 return True  # the document was removed meanwhile
             known = isinstance(exc, (engines.EngineError, lecture.LectureError, render.PDFError))
             if not known:
                 log.exception("Page %s could not be explained", page)
             with self.change:
-                self.trouble[focus.doc] = {
+                self.trouble[doc] = {
                     "kind": getattr(exc, "kind", "failed"), "page": page,
-                    "engine": (self.store.document(focus.doc) or {}).get("engine", ""),
+                    "engine": (self.store.document(doc) or {}).get("engine", ""),
                     "message": str(exc) if known else "Something went wrong in the app. The terminal shows the details.",
                 }
         finally:
             self._set_working()
-            self._clean_up(focus.doc)
+            self._clean_up(doc)
         with self.change:
             self.change.notify_all()
         return True
@@ -147,10 +181,11 @@ class Preparer:
         if lines is None:
             lines = find_lines(self.store.pdf(doc), page, image)
             self.store.save_lines(doc, page, lines)
-        engine = self.store.document(doc)["engine"]
+        current = self.store.document(doc)
+        engine, model = current["engine"], current.get("model") or ""
         if lines:
             self._set_working(doc, page, mode, "explaining")
-            result = engines.explain(engine, image, lines, mode)
+            result = engines.explain(engine, image, lines, mode, model)
         else:
             result = lecture.Page(title="No text on this page", skip=True, steps=[])
         try:
@@ -158,26 +193,40 @@ class Preparer:
         except sqlite3.IntegrityError:
             pass  # the document was removed meanwhile
 
-    def _speak_next(self) -> bool:
-        focus = self.focus
-        if not focus or self.voice_trouble:
-            return False
-        for page in self._wanted(focus):
-            found = self.store.lecture(focus.doc, page, focus.mode)
-            if not found:
+    def _speak_sources(self) -> list[tuple[str, int, int, str, list[int]]]:
+        """Where speech is wanted, in order: the watched pages, then builds, each as (doc, focus page, focus step, mode, pages)."""
+        sources = []
+        if self.focus:
+            f = self.focus
+            sources.append((f.doc, f.page, f.step, f.mode, self._wanted(f)))
+        for doc, mode in self.store.builds():
+            if any(s[0] == doc and s[3] == mode for s in sources):
                 continue
-            steps = found[0].steps
-            start = min(focus.step, len(steps)) if page == focus.page else 0
-            for step in [*steps[start:], *steps[:start]]:
-                out = self.store.audio(focus.doc, voice.key(step.narration))
-                if out.exists():
+            row = self.store.document(doc)
+            if row:
+                sources.append((doc, row["first"], 0, mode, list(range(row["first"], row["last"] + 1))))
+        return sources
+
+    def _speak_next(self) -> bool:
+        if self.voice_trouble:
+            return False
+        for doc, focus_page, focus_step, mode, pages in self._speak_sources():
+            for page in pages:
+                found = self.store.lecture(doc, page, mode)
+                if not found:
                     continue
-                try:
-                    voice.speak(step.narration, out)
-                except voice.VoiceError as exc:
-                    log.warning("%s", exc)
-                    self.voice_trouble = str(exc)
-                    return False
-                self._clean_up(focus.doc)
-                return True
+                steps = found[0].steps
+                start = min(focus_step, len(steps)) if page == focus_page else 0
+                for step in [*steps[start:], *steps[:start]]:
+                    out = self.store.audio(doc, voice.key(step.narration))
+                    if out.exists():
+                        continue
+                    try:
+                        voice.speak(step.narration, out)
+                    except voice.VoiceError as exc:
+                        log.warning("%s", exc)
+                        self.voice_trouble = str(exc)
+                        return False
+                    self._clean_up(doc)
+                    return True
         return False

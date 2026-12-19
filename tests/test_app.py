@@ -276,3 +276,150 @@ def test_export_for_starkstudy_leaves_out_cards_without_a_written_answer(client)
         "cards": [{"id": f"rs-{kept}", "folderId": f"rs-{doc}", "q": "Why?", "a": "Because.", "note": "Notes, page 2", "tag": "Prelims"}],
     }
     assert client.get("/api/export/starkstudy?subject=GS9").status_code == 422
+
+
+# ------------------------------------------------------- models, notes, progress
+def test_engines_list_only_free_models_for_the_free_engines(client):
+    engines_by_id = {e["id"]: e for e in client.get("/api/engines").json()}
+    assert engines_by_id["opencode"]["installed"]
+    for model in engines_by_id["opencode"]["models"]:
+        assert engines._free_opencode_model(model["id"]), model
+    for model in engines_by_id["openrouter"]["models"]:
+        assert model["id"].endswith(":free")
+    assert engines_by_id["opencode"]["default_model"].endswith("-free")
+    assert "sonnet" in [m["id"] for m in engines_by_id["claude"]["models"]]
+
+
+def test_a_paid_model_cannot_be_saved_but_a_free_one_can(client):
+    doc = add(client)["id"]
+    assert client.patch(f"/api/docs/{doc}", json={"engine": "opencode", "model": "openai/gpt-5.6-luna"}).status_code == 422
+    assert client.patch(f"/api/docs/{doc}", json={"engine": "openrouter", "model": "google/gemini-3.5-flash"}).status_code == 422
+    saved = client.patch(f"/api/docs/{doc}", json={"engine": "opencode", "model": "opencode/deepseek-v4.1-flash-free"}).json()
+    assert saved["model"] == "opencode/deepseek-v4.1-flash-free"
+    # Changing teacher without a model falls back to that teacher's free default.
+    switched = client.patch(f"/api/docs/{doc}", json={"engine": "openrouter"}).json()
+    assert switched["model"].endswith(":free")
+
+
+def test_document_can_be_renamed(client):
+    doc = add(client)["id"]
+    assert client.patch(f"/api/docs/{doc}", json={"name": "  Monsoon notes  "}).json()["name"] == "Monsoon notes"
+    assert client.patch(f"/api/docs/{doc}", json={"name": "   "}).status_code == 422
+
+
+def test_prepared_counts_and_transcript(client):
+    doc = add(client)["id"]
+    assert client.get(f"/api/docs/{doc}/transcript").status_code == 422
+    until(client, doc, voiced, page=2)
+    for _ in range(160):  # the pages ahead are rendered and explained in the background
+        if client.get(f"/api/docs/{doc}").json()["prepared"]["quick"] >= 2:
+            break
+        time.sleep(0.05)
+    assert client.get(f"/api/docs/{doc}").json()["prepared"]["quick"] >= 2
+    reply = client.get(f"/api/docs/{doc}/transcript?mode=quick")
+    assert reply.status_code == 200, reply.text
+    assert "## Page 2: page 2" in reply.text and "About page 2" in reply.text and "99 things" in reply.text
+
+
+def test_changing_the_model_retries_a_failed_teacher(client, world):
+    world.problem = ("codex", engines.EngineError("usage limit", "limit"))
+    doc = add(client)["id"]
+    until(client, doc, lambda s: s["status"] == "trouble")
+    world.problem = None
+    assert client.patch(f"/api/docs/{doc}", json={"model": "gpt-test"}).status_code == 200
+    until(client, doc, voiced)
+
+
+def test_a_database_from_before_models_still_opens(tmp_path):
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "study.db")
+    db.execute("""CREATE TABLE documents (id TEXT PRIMARY KEY, name TEXT NOT NULL, pages INTEGER NOT NULL,
+        first INTEGER NOT NULL, last INTEGER NOT NULL, engine TEXT NOT NULL, mode TEXT NOT NULL,
+        page INTEGER NOT NULL, step INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
+        created REAL NOT NULL, opened REAL NOT NULL)""")
+    db.execute("INSERT INTO documents VALUES ('abc','Old notes',3,1,3,'codex','quick',2,0,1,1,1)")
+    db.commit(); db.close()
+    from app.store import Store
+    store = Store(tmp_path)
+    assert store.document("abc")["model"] == ""
+    store.update("abc", model="opencode/muse-ember-1.1-free")
+    assert store.document("abc")["model"].endswith("-free")
+
+
+# ------------------------------------------------- whole-lecture builds and kept status
+def _until_doc(client, doc, test, seconds=30):
+    end = time.time() + seconds
+    while time.time() < end:
+        state = client.get(f"/api/docs/{doc}").json()
+        if test(state):
+            return state
+        time.sleep(0.05)
+    pytest.fail(f"never happened, last state: {state}")
+
+
+def test_completion_status_is_shown_from_upload_and_kept(client):
+    doc = add(client)
+    assert doc["completion"] == {"quick": {"done": 0, "total": 5, "pct": 0}, "full": {"done": 0, "total": 5, "pct": 0}}
+    until(client, doc["id"], voiced, page=1)
+    kept = _until_doc(client, doc["id"], lambda s: s["completion"]["quick"]["done"] >= 1)
+    assert kept["completion"]["quick"]["pct"] >= 20
+
+
+def test_completion_status_survives_a_restart(client, tmp_path):
+    doc = add(client)["id"]
+    until(client, doc, voiced, page=3)
+    with TestClient(server.create_app(tmp_path), base_url="http://localhost:8460") as again:
+        kept = again.get(f"/api/docs/{doc}").json()
+        assert kept["completion"]["quick"]["done"] >= 1
+
+
+def test_build_all_prepares_and_voices_every_page(client):
+    doc = add(client)["id"]
+    started = client.post(f"/api/docs/{doc}/build", json={"mode": "quick"}).json()
+    assert started["build"]["mode"] == "quick" and started["build"]["total"] == 5
+    done = _until_doc(client, doc, lambda s: s["completion"]["quick"]["done"] == 5 and s["build"] is None)
+    assert done["completion"]["quick"]["pct"] == 100
+    assert voiced(until(client, doc, lambda s: s["status"] == "ready", page=5))
+
+
+def test_build_resumes_after_a_restart(client, world, tmp_path):
+    world.problem = ("codex", engines.EngineError("usage limit", "limit"))
+    doc = add(client)["id"]
+    client.post(f"/api/docs/{doc}/build", json={"mode": "quick"})
+    _until_doc(client, doc, lambda s: s["build"] is not None)  # the request is stored even though the teacher is busy
+    world.problem = None
+    with TestClient(server.create_app(tmp_path), base_url="http://localhost:8460") as again:
+        _until_doc(again, doc, lambda s: s["completion"]["quick"]["done"] == 5 and s["build"] is None)
+
+
+def test_cancelling_a_build_keeps_made_pages_and_stops_the_rest(client, world):
+    world.problem = ("codex", engines.EngineError("usage limit", "limit"))
+    doc = add(client)["id"]
+    client.post(f"/api/docs/{doc}/build", json={"mode": "quick"})
+    for _ in range(100):
+        if client.post(f"/api/docs/{doc}/watch", json={"page": 1, "mode": "quick"}).json().get("status") == "trouble":
+            break
+        time.sleep(0.05)
+    assert client.delete(f"/api/docs/{doc}/build").status_code == 204
+    world.problem = None
+    asked = len(world.asked)
+    time.sleep(0.6)
+    assert len(world.asked) == asked
+    assert client.get(f"/api/docs/{doc}").json()["build"] is None
+
+
+def test_opencode_default_model_is_muse_ember_free(client):
+    listed = {e["id"]: e for e in client.get("/api/engines").json()}
+    assert listed["opencode"]["default_model"] == "opencode/muse-ember-1.1-free"
+    assert listed["opencode"]["models"][0]["id"] == "opencode/muse-ember-1.1-free"
+    doc = add(client)["id"]
+    assert client.patch(f"/api/docs/{doc}", json={"engine": "opencode"}).json()["model"] == "opencode/muse-ember-1.1-free"
+
+
+def test_build_finishes_without_a_voice_too(client, world):
+    world.silent = True
+    doc = add(client)["id"]
+    client.post(f"/api/docs/{doc}/build", json={"mode": "quick"})
+    done = _until_doc(client, doc, lambda s: s["build"] is None and s["completion"]["quick"]["done"] == 5)
+    assert done["completion"]["quick"]["pct"] == 100

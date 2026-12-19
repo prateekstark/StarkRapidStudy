@@ -4,7 +4,9 @@ Text inside a PDF is untrusted, so every command line engine runs without
 permission to write or run anything, in a folder that holds only this page.
 
 Only free use is allowed. Command line engines get no API keys, so they can only
-use the account they are signed in to, and OpenRouter only gets free models.
+use the account they are signed in to, and the API engines (OpenRouter directly,
+and OpenCode) only ever get models that cost nothing: OpenRouter models ending
+in :free and OpenCode ``*-free`` models.
 """
 from __future__ import annotations
 
@@ -33,9 +35,10 @@ KEY_FILE = Path.home() / ".config/secrets/api-keys.env"
 class EngineError(Exception):
     """The engine did not answer. `kind` is one of: missing, signed_out, limit, offline, failed."""
 
-    def __init__(self, message: str, kind: str = "failed"):
+    def __init__(self, message: str, kind: str = "failed", output: str = ""):
         super().__init__(message)
         self.kind = kind
+        self.output = output  # stdout kept for engines that report errors there (OpenCode)
 
 
 @dataclass(frozen=True)
@@ -56,7 +59,10 @@ def _classify(text: str) -> str:
     return "failed"
 
 
-PAID = re.compile(r"API_KEY|AUTH_TOKEN|^(ANTHROPIC|OPENAI|GEMINI|GOOGLE|CODEX|CLAUDE)_|^CLAUDECODE$")
+PAID = re.compile(
+    r"API_KEY|AUTH_TOKEN|OPENCODE_|OPENROUTER_|"
+    r"^(ANTHROPIC|OPENAI|GEMINI|GOOGLE|CODEX|CLAUDE|AWS|AZURE|GCP)_|^CLAUDECODE$"
+)
 
 
 def _free_env() -> dict[str, str]:
@@ -82,7 +88,7 @@ def _command(name: str, cmd: list[str], job: Job, stdin: str | None = None) -> s
         _running.discard(proc)
     if proc.returncode != 0:
         detail = (err.strip() or out.strip())[-600:]
-        raise EngineError(f"{name} failed: {detail}", _classify(detail))
+        raise EngineError(f"{name} failed: {detail}", _classify(detail), output=out)
     return out
 
 
@@ -117,13 +123,11 @@ JSON_NOTE = "\n\nReply with one JSON object and nothing else. It must match this
 
 
 def claude(job: Job) -> str | dict:
-    out = _command(
-        "Claude",
-        ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read", "--no-session-persistence",
-         "--output-format", "json", "--json-schema", (job.folder / "schema.json").read_text(),
-         "--model", job.model or "claude-sonnet-5-5"],
-        job, stdin=job.prompt + IMAGE_NOTE,
-    )
+    cmd = ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read", "--no-session-persistence",
+           "--output-format", "json", "--json-schema", (job.folder / "schema.json").read_text()]
+    if job.model:  # empty means the signed-in account's own default model
+        cmd += ["--model", job.model]
+    out = _command("Claude", cmd, job, stdin=job.prompt + IMAGE_NOTE)
     reply = _json_reply("Claude", out)
     if reply.get("is_error"):
         message = str(reply.get("result"))[:400]
@@ -202,12 +206,122 @@ def openrouter(job: Job) -> str:
         raise EngineError(f"OpenRouter returned something unreadable: {reply.text[:200]}") from exc
 
 
+def _free_opencode_model(model: str) -> bool:
+    """OpenCode models that cost nothing: its own ``*-free`` models and :free OpenRouter models."""
+    base = model.split("#", 1)[0]
+    if base.startswith("opencode/"):
+        return base.removeprefix("opencode/").endswith("-free")
+    if base.startswith("openrouter/"):
+        return base.endswith(":free")
+    return False
+
+
+# Popular free models first, vision-capable ones at the top: the page image has to reach the teacher.
+OPENCODE_MODELS = (
+    "opencode/muse-ember-1.1-free",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/nemotron-3.5-super-vl-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "openrouter/nvidia/nemotron-3.5-super-vl:free",
+    "openrouter/google/gemma-4-31b-it:free",
+)
+
+
+def _preferred(models: list[str]) -> list[str]:
+    """Popular free models first, the rest in the order they were found."""
+    rank = {m: i for i, m in enumerate(OPENCODE_MODELS)}
+    return sorted(models, key=lambda m: rank.get(m, len(rank)))
+
+
+def model_label(model: str) -> str:
+    """A readable name for the picker: opencode/deepseek-v4.1-flash-free -> Deepseek V4.1 Flash (free)."""
+    name = model.split("/", 1)[-1].removesuffix(":free").removesuffix("-free")
+    words = [w.upper() if w in ("vl", "ai", "llm") else w[:1].upper() + w[1:] for w in name.split("-")]
+    return " ".join(words) + " (free)"
+OPENROUTER_MODELS = (
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "nvidia/nemotron-3.5-lightning:free",
+)
+
+
+def _opencode_text(out: str) -> str:
+    """The model's text from OpenCode's JSON event stream. Errors arrive as events, with exit code 0."""
+    texts, error = [], ""
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "text":
+            texts.append(str(event.get("part", {}).get("text", "")))
+        elif event.get("type") == "error":
+            err = event.get("error", {})
+            status = err.get("status")
+            kind = "limit" if status == 429 else "signed_out" if status == 401 else _classify(str(err.get("message", "")))
+            error = f"{err.get('message', 'OpenCode failed')}"
+            raise EngineError(f"OpenCode failed: {error[:300]}", kind)
+    text = "".join(texts).strip()
+    if not text:
+        raise EngineError("OpenCode returned no text.")
+    return text
+
+
+def opencode(job: Job) -> str:
+    model = job.model or OPENCODE_MODELS[0]
+    if not _free_opencode_model(model):
+        raise EngineError(f"{model} is not a free model. OpenCode may only use free models here.")
+    # A page could tell the model to run tools. Deny everything except reading this folder,
+    # which holds only the page image. Denying read as well makes OpenCode's free gateway
+    # reject the request outright, so read stays allowed (verified live against the free tier).
+    (job.folder / "opencode.json").write_text(json.dumps({"permission": {"*": "deny", "read": "allow"}}))
+    try:
+        out = _command(
+            "OpenCode",
+            ["opencode", "run", "--format", "json", "--archived", "-m", model,
+             "-f", str(job.folder / "page.png"), job.prompt + JSON_NOTE + (job.folder / "schema.json").read_text()],
+            job,
+        )
+    except EngineError as exc:  # OpenCode exits non-zero but still reports the real error as an event
+        if not exc.output:
+            raise
+        out = exc.output
+    return _opencode_text(out)
+
+
+_cache: dict = {"at": 0.0, "models": list(OPENCODE_MODELS)}
+
+
+def opencode_models() -> list[str]:
+    """Free models OpenCode currently offers, refreshed at most every five minutes."""
+    import time
+
+    if time.monotonic() - _cache["at"] < 300 or not shutil.which("opencode"):
+        return _preferred(list(_cache["models"]))
+    try:
+        reply = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=20, env=_free_env())
+        found = [ln.strip() for ln in reply.stdout.splitlines() if _free_opencode_model(ln.strip())]
+    except (OSError, subprocess.TimeoutExpired):
+        found = []
+    if found:
+        _cache["models"] = found
+    _cache["at"] = time.monotonic()
+    # Popular free models stay first however OpenCode orders its list.
+    return _preferred(list(_cache["models"]))
+
+
 @dataclass(frozen=True)
 class Engine:
     label: str
     ask: Callable[[Job], str | dict]
     command: str  # empty when it needs no program
     host: str  # where it sends the page
+    models: tuple[str, ...] = ("",)  # "" means the signed-in account's default
+    default_model: str = ""
+    note: str = "Uses the account signed in on this computer. No API key and no paid API use."
 
     @property
     def installed(self) -> bool:
@@ -217,11 +331,38 @@ class Engine:
 DEFAULT = "codex"
 ENGINES = {
     "codex": Engine("ChatGPT", codex, "codex", "chatgpt.com"),
-    "claude": Engine("Claude", claude, "claude", "api.anthropic.com"),
+    "claude": Engine("Claude", claude, "claude", "api.anthropic.com",
+                     models=("", "sonnet", "opus", "haiku", "fable")),
     "antigravity": Engine("Antigravity", antigravity, "agy", "cloudcode-pa.googleapis.com"),
-    "gemini": Engine("Gemini", gemini, "gemini", "cloudcode-pa.googleapis.com"),
-    "openrouter": Engine("OpenRouter (free models)", openrouter, "", "openrouter.ai"),
+    "gemini": Engine("Gemini", gemini, "gemini", "cloudcode-pa.googleapis.com",
+                     models=("", "auto", "gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.1-flash-lite")),
+    "openrouter": Engine("OpenRouter (free models)", openrouter, "", "openrouter.ai",
+                         models=OPENROUTER_MODELS, default_model=OPENROUTER_MODELS[0],
+                         note="Only models ending in :free, charged at zero price. Uses an OpenRouter key only for those."),
+    "opencode": Engine("OpenCode (free models)", opencode, "opencode", "opencode.ai",
+                       models=OPENCODE_MODELS, default_model=OPENCODE_MODELS[0],
+                       note="Only free models (names ending -free, or OpenRouter :free through OpenCode). No paid model can be picked."),
 }
+
+
+def check_model(engine_id: str, model: str) -> str:
+    """The model an engine may use, or why not. This is what keeps every option free of charge."""
+    engine = ENGINES[engine_id]
+    model = (model or "").strip()
+    if engine_id == "opencode":
+        model = model or engine.default_model
+        if not _free_opencode_model(model):
+            raise EngineError(f"{model} is not a free model. OpenCode may only use free models here.")
+    elif engine_id == "openrouter":
+        model = model or engine.default_model
+        if not model.endswith(":free"):
+            raise EngineError(f"{model} is not a free model. Only models ending in :free are allowed.")
+    elif engine.models != ("",):
+        if model not in engine.models:
+            raise EngineError(f"{model} is not a model {engine.label} offers here. Choose one from the list.")
+    elif model and not re.fullmatch(r"[A-Za-z0-9._\-:/]{1,80}", model):
+        raise EngineError("That model name has characters a command line cannot take safely.")
+    return model
 
 
 def _check_connection(engine: Engine) -> None:
@@ -240,20 +381,40 @@ def build_prompt(lines: list[Line], mode: str) -> str:
     return f"{teacher}\n{pace}\n# Lines on this page\n\n{as_prompt(lines)}\n"
 
 
+def _explain_with(ask, folder: Path, prompt: str, model: str, lines: list[Line]) -> lecture.Page:
+    try:
+        return lecture.parse(ask(Job(folder, prompt, model)), lines)
+    except lecture.LectureError as exc:
+        again = f"{prompt}\n# Your last answer could not be used\n\n{exc}\nAnswer again and fix this.\n"
+        return lecture.parse(ask(Job(folder, again, model)), lines)
+
+
 def explain(engine: str, image: Path, lines: list[Line], mode: str = "full", model: str = "") -> lecture.Page:
-    """Explain one page. An unusable answer is sent back once, with the reason."""
+    """Explain one page. An unusable answer is sent back once, with the reason.
+
+    Free OpenRouter models are individually rate-limited upstream, so when the
+    chosen one reports a limit the other free models are tried before giving up.
+    OpenCode's free models share one allowance, so rotating there would not help.
+    """
     chosen = ENGINES[engine]
+    model = check_model(engine, model)
     if not chosen.installed:
         raise EngineError(f"{chosen.label} is not installed.", "missing")
     _check_connection(chosen)
-    ask = chosen.ask
+    candidates = [model]
+    if engine == "openrouter":
+        candidates += [m for m in chosen.models if m != model]
     prompt = build_prompt(lines, mode)
     with tempfile.TemporaryDirectory(prefix="rapidstudy-") as tmp:
         folder = Path(tmp)
         shutil.copyfile(image, folder / "page.png")
         (folder / "schema.json").write_text(json.dumps(lecture.schema()))
-        try:
-            return lecture.parse(ask(Job(folder, prompt, model)), lines)
-        except lecture.LectureError as exc:
-            again = f"{prompt}\n# Your last answer could not be used\n\n{exc}\nAnswer again and fix this.\n"
-            return lecture.parse(ask(Job(folder, again, model)), lines)
+        last: EngineError | None = None
+        for candidate in candidates:
+            try:
+                return _explain_with(chosen.ask, folder, prompt, candidate, lines)
+            except EngineError as exc:
+                if exc.kind != "limit":
+                    raise
+                last = exc
+        raise last

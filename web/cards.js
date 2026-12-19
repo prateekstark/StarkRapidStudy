@@ -2,7 +2,7 @@
 import { api, h, spotlight, svg } from "./kit.js";
 
 /** Open a dialog and answer with what it was closed with, or null. */
-function ask(content, name) {
+export function ask(content, name) {
   return new Promise((resolve) => {
     let result = null;
     const box = h("dialog", { class: name, onclose: () => { box.remove(); resolve(result); },

@@ -1,7 +1,7 @@
-import { changeCard, writeCard } from "./cards.js";
+import { ask, changeCard, writeCard } from "./cards.js";
 import { api, boxRect, h, icon, samePlace, spotlight, svg } from "./kit.js";
 
-const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const PAUSE = 450; // ms between two steps
 const TAGS = { prelims: "Prelims", mains: "Mains", both: "Prelims and Mains" };
 const saved = {
@@ -31,6 +31,13 @@ export async function player(root, id, stillHere, to = {}) {
   let ended = false;
   let speed = SPEEDS.includes(Number(saved.get("speed", 1))) ? Number(saved.get("speed", 1)) : 1;
   let muted = saved.get("muted", "no") === "yes";
+  let volume = Math.min(1, Math.max(0, Number(saved.get("volume", 1)) || 0));
+  if (!saved.get("volume")) volume = 1;
+  let loopStep = saved.get("loop", "no") === "yes";
+  let pausePage = saved.get("pausePage", "no") === "yes";
+  let theater = saved.get("theater", "no") === "yes";
+  let capScale = Math.min(1.4, Math.max(0.85, Number(saved.get("capScale", 1)) || 1));
+  let dim = Math.min(0.9, Math.max(0.3, Number(saved.get("dim", 0.68)) || 0.68));
   let way = 1; // the direction to leave a skipped page: 1 or -1
   let visit = 0; // goes up with every page change, so late answers are ignored
   let pollTimer = 0;
@@ -80,17 +87,89 @@ export async function player(root, id, stillHere, to = {}) {
   const muteButton = button("sound", "Mute (M)", mute);
   const speeds = h("select", { "aria-label": "Speed", onchange: () => { setSpeed(Number(speeds.value)); speeds.blur(); } },
     SPEEDS.map((s) => h("option", { value: String(s) }, `${s}×`)));
+  const fullButton = button("expand", "Full screen (F)", fullscreen);
+  const boardButton = button("board", "Hide the side panel (T)", toggleTheater);
+  const notesLink = h("a", { class: "button plain", href: `/api/docs/${id}/transcript?mode=${mode}`, download: `${doc.name} notes` }, "Notes");
+  const volumeInput = h("input", { type: "range", min: "0", max: "100", step: "1", value: String(Math.round(volume * 100)),
+    "aria-label": "Volume", title: "Volume",
+    oninput: () => { volume = Number(volumeInput.value) / 100; audio.volume = muted ? 0 : volume; saved.set("volume", String(volume)); } });
 
-  root.replaceChildren(h("div", { class: "player" },
+  const check = (label, get, set) => h("label", { class: "check" },
+    h("input", { type: "checkbox", checked: get(), onchange: (event) => set(event.target.checked) }), label);
+  const loopCheck = check("Repeat this step", () => loopStep, (v) => { loopStep = v; saved.set("loop", v ? "yes" : "no"); });
+  const pauseCheck = check("Pause at the end of each page", () => pausePage, (v) => { pausePage = v; saved.set("pausePage", v ? "yes" : "no"); });
+  const capOut = h("span", {}, `${Math.round(capScale * 100)}%`);
+  const dimInput = h("input", { type: "range", min: "30", max: "90", step: "1", value: String(Math.round(dim * 100)), "aria-label": "Spotlight strength",
+    oninput: () => { dim = Number(dimInput.value) / 100; saved.set("dim", String(dim)); applyView(); } });
+  const settings = h("details", { class: "view-settings" },
+    h("summary", { class: "button plain", title: "Playback and view options", "aria-label": "Playback and view options" }, "Options"),
+    h("div", { class: "view-panel" },
+      h("div", { class: "view-row" }, h("span", {}, "Volume"), volumeInput),
+      h("div", { class: "view-row" }, h("span", {}, "Spotlight"), dimInput),
+      h("div", { class: "view-row" }, h("span", {}, "Caption size"), capOut,
+        h("button", { class: "button plain", type: "button", "aria-label": "Smaller captions", onclick: () => setCap(capScale - 0.1) }, "A−"),
+        h("button", { class: "button plain", type: "button", "aria-label": "Larger captions", onclick: () => setCap(capScale + 0.1) }, "A+")),
+      loopCheck, pauseCheck,
+      h("div", { class: "view-row" },
+        h("button", { class: "button plain", type: "button", onclick: () => toggleTheater() }, "Side panel (T)"),
+        h("button", { class: "button plain", type: "button", onclick: () => showHelp() }, "? Keys"))));
+
+  const shell = h("div", { class: "player" },
     h("header", { class: "bar" },
       h("a", { class: "button plain", href: "#/" }, "All documents"),
       h("span", { class: "title", title: doc.name }, doc.name),
       h("div", { class: "pager" }, button("back", "Previous page (Shift + Left arrow)", () => turn(-1)), pageInput,
         h("span", {}, `of ${doc.last}`), button("next", "Next page (Shift + Right arrow)", () => turn(1))),
-      h("div", { class: "switch", role: "group", "aria-label": "Pace" }, modes), teacher),
+      h("div", { class: "switch", role: "group", "aria-label": "Pace" }, modes), teacher, notesLink, settings),
     stage, board,
     h("footer", { class: "controls" }, h("div", {}, backButton, playButton, nextButton, repeatButton), steps,
-      h("div", {}, zoomButton, muteButton, speeds))));
+      h("div", {}, zoomButton, boardButton, fullButton, muteButton, speeds)));
+  root.replaceChildren(shell);
+  applyView();
+
+  function applyView() {
+    shell.style.setProperty("--cap", String(capScale));
+    shell.style.setProperty("--dim", String(dim));
+    shell.classList.toggle("theater", theater);
+    capOut.textContent = `${Math.round(capScale * 100)}%`;
+    loopCheck.querySelector("input").checked = loopStep;
+    pauseCheck.querySelector("input").checked = pausePage;
+    boardButton.setAttribute("aria-pressed", String(theater));
+  }
+
+  function setCap(value) {
+    capScale = Math.min(1.4, Math.max(0.85, Math.round(value * 20) / 20));
+    saved.set("capScale", String(capScale));
+    applyView();
+  }
+
+  function toggleTheater() {
+    theater = !theater;
+    saved.set("theater", theater ? "yes" : "no");
+    applyView();
+    requestAnimationFrame(fit);
+  }
+
+  function fullscreen() {
+    const done = document.fullscreenElement ? document.exitFullscreen?.() : shell.requestFullscreen?.();
+    Promise.resolve(done).catch(() => {});
+  }
+
+  function showHelp() {
+    const rows = [
+      ["Space", "Play or pause"], ["← →", "Previous or next step"], ["Shift + ← →", "Previous or next page"],
+      ["R", "Repeat step"], ["H", "Highlight step"], ["C", "Clip step as a card"], ["Z", "Zoom and follow"],
+      ["M", "Mute"], ["[ ]", "Slower or faster"], ["0", "Normal speed"], ["L", "Repeat this step"],
+      ["T", "Hide or show the side panel"], ["F", "Full screen"], ["+ −", "Caption size"],
+      ["Esc", "Close a selection"], ["?", "This list"],
+    ];
+    ask((close) => [
+      h("div", { class: "help" }, h("h2", {}, "Keys in a lecture"),
+        h("dl", {}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+        h("p", {}, "Drag over the page to highlight or clip any part of it. Click a highlighted part to jump to its step."),
+        h("div", { class: "row" }, h("button", { class: "button main", type: "button", onclick: () => close(null) }, "Close"))),
+    ], "help").catch(() => {});
+  }
 
   /** Place the page: all of it, or large enough to read and moved to where the lecture is. */
   function fit() {
@@ -228,8 +307,9 @@ export async function player(root, id, stillHere, to = {}) {
 
   async function useEngine(value) {
     try {
-      await api(`/docs/${id}`, { method: "PATCH", body: { engine: value } });
+      const savedDoc = await api(`/docs/${id}`, { method: "PATCH", body: { engine: value } });
       engine = value;
+      doc.model = savedDoc?.model ?? doc.model;
     } catch (error) {
       data = { status: "lost", message: error.message };
     }
@@ -430,6 +510,7 @@ export async function player(root, id, stillHere, to = {}) {
         audio.src = current.audio;
       }
       audio.defaultPlaybackRate = audio.playbackRate = speed;
+      audio.volume = volume;
       audio.muted = muted;
       if (playing) {
         audio.play().catch((error) => {
@@ -450,6 +531,16 @@ export async function player(root, id, stillHere, to = {}) {
 
   function stepOver() {
     progress(1);
+    if (loopStep && !ended) {
+      stepTimer = setTimeout(() => { stepTimer = 0; go(step); }, PAUSE / speed);
+      return;
+    }
+    if (pausePage && data.status === "ready" && step >= data.steps.length - 1 && page < doc.last) {
+      playing = false;
+      drawButtons();
+      say("End of page. Press play or → to go on.", ["Next page", () => { playing = true; turn(1); }]);
+      return;
+    }
     stepTimer = setTimeout(() => { stepTimer = 0; move(1); }, PAUSE / speed);
   }
   audio.addEventListener("ended", stepOver);
@@ -502,10 +593,15 @@ export async function player(root, id, stillHere, to = {}) {
   }
 
   function setSpeed(value) {
-    speed = value;
-    audio.defaultPlaybackRate = audio.playbackRate = value;
-    saved.set("speed", value);
+    speed = SPEEDS.includes(value) ? value : 1;
+    audio.defaultPlaybackRate = audio.playbackRate = speed;
+    saved.set("speed", speed);
     drawButtons();
+  }
+
+  function stepSpeed(by) {
+    const at = Math.max(0, Math.min(SPEEDS.length - 1, SPEEDS.indexOf(speed) + by));
+    setSpeed(SPEEDS[at]);
   }
 
   // ---------------------------------------------------------------- drawing
@@ -542,9 +638,12 @@ export async function player(root, id, stillHere, to = {}) {
     sentences.forEach((s) => { s.from /= from || 1; });
     board.replaceChildren(...[
       h("div", { class: "where" }, h("span", {}, `${step + 1} of ${data.steps.length}`),
-        TAGS[current.exam_tag] && h("span", { class: `tag ${current.exam_tag}` }, TAGS[current.exam_tag])),
+        h("span", { class: "pct" }, ""), TAGS[current.exam_tag] && h("span", { class: `tag ${current.exam_tag}` }, TAGS[current.exam_tag])),
       h("h1", {}, current.heading),
       h("p", { class: "caption" }, sentences.map((s) => s.el)),
+      data.steps.length > 1 && h("nav", { class: "outline", "aria-label": "Steps on this page" },
+        data.steps.map((s, n) => h("button", { type: "button", class: n === step ? "now" : "",
+          "aria-current": n === step ? "step" : undefined, onclick: () => go(n) }, `${n + 1}. ${s.heading}`))),
       h("p", { class: "hint notice", role: "status" }),
       h("div", { class: "keep" }),
       current.key_facts.length > 0 && h("section", { class: "notes" }, h("h2", {}, "Worth remembering"),
@@ -573,6 +672,8 @@ export async function player(root, id, stillHere, to = {}) {
     });
     const fill = steps.children[step]?.querySelector("b");
     if (fill) fill.style.width = `${Math.min(1, share) * 100}%`;
+    const pct = board.querySelector(".pct");
+    if (pct) pct.textContent = share > 0 && share < 1 ? `${Math.round(share * 100)}%` : "";
   }
 
   const labelOf = (key) => engines.find((e) => e.id === key)?.label ?? "The teacher";
@@ -582,6 +683,7 @@ export async function player(root, id, stillHere, to = {}) {
     if (ended) {
       return heading("End of the lesson", h("p", {}, `You reached page ${doc.last}.`),
         h("div", { class: "row" }, h("a", { class: "button main", href: `#/revise/${id}` }, "Revise"), h("a", { class: "button", href: "#/" }, "All documents"),
+          h("a", { class: "button", href: `/api/docs/${id}/transcript?mode=${mode}` }, "Download notes"),
           h("button", { class: "button", type: "button", onclick: () => { playing = true; open(doc.first); } }, "Start again")));
     }
     if (data.status === "trouble") {
@@ -628,6 +730,9 @@ export async function player(root, id, stillHere, to = {}) {
     zoomButton.setAttribute("aria-pressed", String(zoomed()));
     speeds.value = String(speed);
     teacher.value = engine;
+    teacher.title = `Teacher: ${engines.find((e) => e.id === engine)?.label ?? engine}${doc.model ? ` (${doc.model})` : ""}. Pages not ready yet will use it`;
+    notesLink.href = `/api/docs/${id}/transcript?mode=${mode}`;
+    boardButton.title = theater ? "Show the side panel (T)" : "Hide the side panel (T)";
     pageInput.value = page;
     modes.forEach((b, n) => b.setAttribute("aria-pressed", String(mode === ["quick", "full"][n])));
     repeatButton.disabled = !now() || ended;
@@ -652,6 +757,11 @@ export async function player(root, id, stillHere, to = {}) {
     const action = {
       " ": toggle, ArrowLeft: () => (event.shiftKey ? turn(-1) : move(-1)), ArrowRight: () => (event.shiftKey ? turn(1) : move(1)),
       r: repeat, m: mute, z: zoom, h: highlightStep, c: clipStep, Escape: selection ? unselect : null,
+      f: fullscreen, t: toggleTheater,
+      l: () => { loopStep = !loopStep; saved.set("loop", loopStep ? "yes" : "no"); applyView(); },
+      "[": () => stepSpeed(-1), "]": () => stepSpeed(1), "0": () => setSpeed(1),
+      "+": () => setCap(capScale + 0.1), "=": () => setCap(capScale + 0.1), "-": () => setCap(capScale - 0.1),
+      "?": showHelp,
     }[event.key.length === 1 ? event.key.toLowerCase() : event.key];
     if (!action) return;
     if (event.key === " " && event.target.matches("button, a, summary")) return; // the key presses that button

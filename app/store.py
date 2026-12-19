@@ -18,7 +18,8 @@ from .srs import Srs
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, pages INTEGER NOT NULL,
-    first INTEGER NOT NULL, last INTEGER NOT NULL, engine TEXT NOT NULL, mode TEXT NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
     page INTEGER NOT NULL, step INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL, opened REAL NOT NULL
 );
@@ -40,11 +41,14 @@ CREATE TABLE IF NOT EXISTS cards (
     boxes TEXT NOT NULL, q TEXT NOT NULL, a TEXT NOT NULL, tag TEXT NOT NULL, picture INTEGER NOT NULL,
     srs TEXT, due INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS builds (
+    doc TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE, mode TEXT NOT NULL, started REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS highlights_by_page ON highlights (doc, page);
 CREATE INDEX IF NOT EXISTS cards_by_page ON cards (doc, page);
 """
 _LINES = TypeAdapter(list[Line])
-EDITABLE = {"first", "last", "engine", "mode", "page", "step", "started", "opened"}
+EDITABLE = {"name", "first", "last", "engine", "model", "mode", "page", "step", "started", "opened"}
 
 
 class Store:
@@ -54,6 +58,9 @@ class Store:
         with closing(self._open()) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(_SCHEMA)
+            columns = {r[1] for r in db.execute("PRAGMA table_info(documents)")}
+            if "model" not in columns:  # a database from before per-document models
+                db.execute("ALTER TABLE documents ADD COLUMN model TEXT NOT NULL DEFAULT ''")
 
     def _open(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.root / "study.db", timeout=10)
@@ -88,8 +95,8 @@ class Store:
         try:
             shutil.move(pdf, self.pdf(doc))
             self._write(
-                "INSERT INTO documents (id, name, pages, first, last, engine, mode, page, created, opened)"
-                " VALUES (?, ?, ?, 1, ?, ?, 'quick', 1, ?, ?)",
+                "INSERT INTO documents (id, name, pages, first, last, engine, model, mode, page, created, opened)"
+                " VALUES (?, ?, ?, 1, ?, ?, '', 'quick', 1, ?, ?)",
                 doc, name, pages, pages, engine, now, now,
             )
         except Exception:
@@ -195,3 +202,38 @@ class Store:
     def finished(self, doc: str) -> int:
         """How many pages have a lecture, in either mode."""
         return self._read("SELECT COUNT(DISTINCT page) AS n FROM lectures WHERE doc = ?", doc)[0]["n"]
+
+    def prepared_counts(self, doc: str) -> dict[str, int]:
+        """Pages with a lecture inside the chosen range, counted per pace."""
+        rows = self._read(
+            "SELECT l.mode, COUNT(*) AS n FROM lectures l JOIN documents d ON d.id = l.doc"
+            " WHERE l.doc = ? AND l.page BETWEEN d.first AND d.last GROUP BY l.mode", doc,
+        )
+        return {"quick": 0, "full": 0, **{r["mode"]: r["n"] for r in rows}}
+
+    # ------------------------------------------------------- whole-lecture builds
+    # A build is only the request; what is done is whatever lectures and audio
+    # are already stored. Closing the app mid-build therefore loses nothing:
+    # on the next start the missing pages are simply picked up again.
+    def start_build(self, doc: str, mode: str) -> None:
+        self._write("INSERT OR REPLACE INTO builds VALUES (?, ?, ?)", doc, mode, time.time())
+
+    def stop_build(self, doc: str) -> None:
+        self._write("DELETE FROM builds WHERE doc = ?", doc)
+
+    def build(self, doc: str) -> dict | None:
+        rows = self._read("SELECT * FROM builds WHERE doc = ?", doc)
+        return dict(rows[0]) if rows else None
+
+    def builds(self) -> list[tuple[str, str]]:
+        """Documents being built whole, oldest first: (doc, mode)."""
+        return [(r["doc"], r["mode"]) for r in self._read("SELECT * FROM builds ORDER BY started")]
+
+    def lectures(self, doc: str, mode: str) -> list[tuple[int, Page]]:
+        """Every finished page of one pace inside the chosen range, for the transcript."""
+        rows = self._read(
+            "SELECT l.page, l.json FROM lectures l JOIN documents d ON d.id = l.doc"
+            " WHERE l.doc = ? AND l.mode = ? AND l.page BETWEEN d.first AND d.last ORDER BY l.page",
+            doc, mode,
+        )
+        return [(r["page"], Page.model_validate_json(r["json"])) for r in rows]

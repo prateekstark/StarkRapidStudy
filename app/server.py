@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
@@ -36,9 +36,15 @@ FOREVER = {"Cache-Control": "private, max-age=31536000, immutable"}
 
 
 class Settings(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] | None = None
     first: int | None = Field(None, ge=1)
     last: int | None = Field(None, ge=1)
     engine: str | None = None
+    model: str | None = Field(None, max_length=120)
+    mode: Literal["quick", "full"] | None = None
+
+
+class Build(BaseModel):
     mode: Literal["quick", "full"] | None = None
 
 
@@ -125,7 +131,16 @@ def create_app(data: Path) -> FastAPI:
         return found
 
     def public(doc: dict) -> dict:
+        prepared = store.prepared_counts(doc["id"])
+        build = store.build(doc["id"])
+        total = doc["last"] - doc["first"] + 1
+        # Completion comes from the lectures actually stored, so it is kept across restarts by construction.
+        completion = {pace: {"done": prepared.get(pace, 0), "total": total,
+                             "pct": round(100 * prepared.get(pace, 0) / total) if total else 0}
+                      for pace in ("quick", "full")}
         return {**doc, "started": bool(doc["started"]), "finished": store.finished(doc["id"]),
+                "prepared": prepared, "completion": completion,
+                "build": {**build, "done": prepared.get(build["mode"], 0), "total": total} if build else None,
                 "cards": len(store.cards(doc["id"])), "due": store.due(now_ms()).get(doc["id"], 0)}
 
     def need_page(doc: str, page: int) -> dict:
@@ -142,8 +157,20 @@ def create_app(data: Path) -> FastAPI:
 
     @app.get("/api/engines")
     def list_engines():
-        return [{"id": k, "label": e.label, "installed": e.installed, "default": k == engines.DEFAULT}
-                for k, e in engines.ENGINES.items()]
+        out = []
+        for k, e in engines.ENGINES.items():
+            models = engines.opencode_models() if k == "opencode" else list(e.models)
+            default_model = e.default_model or (models[0] if k == "opencode" and models else "")
+            if default_model and default_model not in models:
+                models = [default_model, *models]
+            elif default_model in models:  # the default leads the list
+                models = [default_model, *[m for m in models if m != default_model]]
+            out.append({
+                "id": k, "label": e.label, "installed": e.installed, "default": k == engines.DEFAULT,
+                "host": e.host, "note": e.note, "default_model": default_model,
+                "models": [{"id": m, "label": engines.model_label(m) if m else "Account default"} for m in models],
+            })
+        return out
 
     @app.get("/api/docs")
     def documents():
@@ -180,11 +207,19 @@ def create_app(data: Path) -> FastAPI:
             raise HTTPException(422, f"Choose pages between 1 and {now['pages']}, first page first.")
         if merged["engine"] not in engines.ENGINES:
             raise HTTPException(422, "This engine is not known.")
+        if "engine" in changes and "model" not in changes:
+            changes["model"] = engines.ENGINES[merged["engine"]].default_model
+            merged["model"] = changes["model"]
+        try:
+            merged["model"] = engines.check_model(merged["engine"], merged.get("model") or "")
+        except engines.EngineError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        changes["model"] = merged["model"]
         if not merged["first"] <= now["page"] <= merged["last"]:
             changes |= {"page": merged["first"], "step": 0}
         if changes:
             store.update(doc, **changes)
-        if "engine" in changes:
+        if "engine" in changes or "model" in settings.model_fields_set:
             preparer.retry(doc)
         return public(store.document(doc))
 
@@ -240,6 +275,47 @@ def create_app(data: Path) -> FastAPI:
     def retry(doc: str):
         need(doc)
         preparer.retry(doc)
+
+    @app.post("/api/docs/{doc}/build")
+    def build(doc: str, want: Build | None = None):
+        """Build the whole chosen range in the background. Pages already stored are kept, the rest follow one by one."""
+        found = need(doc)
+        store.start_build(doc, (want.mode if want else None) or found["mode"])
+        preparer.wake()
+        return public(store.document(doc))
+
+    @app.delete("/api/docs/{doc}/build", status_code=204)
+    def unbuild(doc: str):
+        need(doc)
+        store.stop_build(doc)
+        preparer.wake()
+
+    @app.get("/api/docs/{doc}/transcript")
+    def transcript(doc: str, mode: Literal["quick", "full"] | None = None):
+        """The lectures made so far as one readable notes file, in page order."""
+        found = need(doc)
+        pace = mode or found["mode"]
+        pages = [(n, p) for n, p in store.lectures(doc, pace) if not p.skip]
+        if not pages:
+            raise HTTPException(422, f"No pages are prepared in {pace} pace yet.")
+        tags = {"prelims": "Prelims", "mains": "Mains", "both": "Prelims and Mains"}
+        lines = [f"# {found['name']} — notes", "",
+                 f"Pages {found['first']}–{found['last']} · {pace} pace · "
+                 f"{len(pages)} of {found['last'] - found['first'] + 1} pages prepared. "
+                 "Written by an AI teacher; check important facts against the PDF.", ""]
+        for number, page in pages:
+            lines += [f"## Page {number}: {page.title}", ""]
+            for i, step in enumerate(page.steps, 1):
+                tag = f" [{tags[step.exam_tag]}]" if step.exam_tag in tags else ""
+                lines += [f"### {i}. {step.heading}{tag}", "", step.narration, ""]
+                if step.key_facts:
+                    lines += [*(f"- {fact}" for fact in step.key_facts), ""]
+                if step.background:
+                    lines += [f"> Not in the PDF: {step.background}", ""]
+                lines += [f"**Card:** {step.card.q}", f"_{step.card.a}_", ""]
+        text = "\n".join(lines)
+        return Response(text, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{doc}-{pace}-notes.md"'})
 
     # ------------------------------------------------- highlights and cards
     @app.get("/api/docs/{doc}/pages/{page}/marks")

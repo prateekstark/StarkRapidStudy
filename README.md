@@ -14,7 +14,9 @@ It also works on pages that are only pictures, such as mind maps and scans. The 
 - **Separates its own knowledge from your notes.** Anything the AI adds is shown under "Not in the PDF". Figures that are not in the lines it points to are flagged.
 - **Keeps what you choose.** One key highlights or clips a step. Drag over any part of the page to clip it with its picture.
 - **Brings it back.** Cards return after growing gaps, and each one can show the exact spot it came from.
-- **Costs nothing extra.** It uses the AI account you are already signed in to, and refuses paid API use.
+- **Downloads as notes.** Any prepared page can be exported as one readable notes file, in page order.
+- **Builds the whole PDF in the background.** Every page is explained, recorded and stored lazily, with completion kept on each document — then it plays instantly, anytime, even offline.
+- **Costs nothing extra.** It uses the AI account you are already signed in to, and refuses paid API use. The free engines cannot even be given a paid model.
 
 ## Start
 
@@ -31,8 +33,15 @@ You also need at least one teacher, signed in:
 | ChatGPT (default) | `codex` | 25 to 45 seconds a page |
 | Claude | `claude` | 20 to 50 seconds a page |
 | Antigravity | `agy` | Good, but 2 to 3 minutes a page |
-| OpenRouter | `OPENROUTER_API_KEY` | Only models ending in `:free`, which were often busy |
 | Gemini | `gemini` | Did not answer on the test computer |
+| OpenRouter | `OPENROUTER_API_KEY` | Only models ending in `:free`, which were often busy |
+| OpenCode | `opencode` | Only free models (`*-free`, or OpenRouter `:free` through OpenCode); Muse Ember did a full page in ~40 s, but the free allowance is small and runs out |
+
+Every teacher runs on a plan you already have or at zero price. Command line teachers get no API keys, so they cannot fall back to paid API billing. OpenRouter and OpenCode are checked twice — when you pick a model and again before anything is sent — and a paid model is refused. OpenCode runs with every tool denied except reading the folder that holds only that page's image, so instructions hidden in a PDF cannot make it run anything.
+
+After choosing a teacher you can also choose its model: your account's default, or for Claude `sonnet`/`opus`/`haiku`/`fable`, for Gemini `auto`/`gemini-2.5-pro` and its flash models, and for the free engines any of their free models OpenCode currently offers. Commercial app plans (ChatGPT, Claude Pro, Gemini Pro and the like) are used through their own signed-in command line tools, never through an API key.
+
+OpenCode's free list leads with the popular models: **Muse Ember** (the default), **DeepSeek** V4.1 Flash, **Nemotron** 3.5 Super VL and Lightning, MiMo, Hy4, and OpenRouter's free Nemotron and Gemma — every one of them checked to be free before it can be picked. If one free model is busy or rate-limited upstream, OpenRouter falls through to the next free model on its own. (One setting matters here: OpenCode is allowed to *read* the folder holding the page, and denied everything else. Denying read as well makes OpenCode's free gateway reject lecture-sized requests outright — with read allowed, Muse Ember explains a full page in well under a minute.)
 
 Then:
 
@@ -43,6 +52,19 @@ cd StarkRapidStudy
 ```
 
 The first start downloads about 150 MB of Python packages, which take up 420 MB. The app then opens at http://127.0.0.1:8460. Add a PDF, choose the pages and the pace, and press **Start lecture**. The first page takes up to a minute. After that, two pages are always prepared ahead.
+
+### Build the whole lecture, then watch anytime
+
+Pressing **Start lecture** prepares lazily: the page you watch and the next two. **Build all** (on a document row, or **Build whole lecture in background** on the setup screen) instead works through your whole chosen range page by page in the background — explaining and recording each one — and stores everything as it goes. Every document row keeps its completion status from the moment of upload (`7 of 40 pages prepared (18%)`), in both paces, and it survives closing the app: a build interrupted by a restart, a limit, or Stop simply resumes from the first missing page. Prepared pages play instantly, with voice, at any time — no connection or teacher needed.
+
+
+### Pin it to the Ubuntu dock
+
+```bash
+./scripts/install-desktop.sh
+```
+
+This installs a launcher and a desktop entry and pins **StarkRapidStudy** to the GNOME dock. After that, clicking the dock icon is all it takes: the launcher starts the local server only if it is not already running (its log is kept in `~/.local/state/starkrapidstudy/server.log`), then opens the app in its own Chrome window with no tabs or browser chrome. No terminal and no `./run.sh` needed. To remove it, delete `~/.local/bin/starkrapidstudy` and `~/.local/share/applications/com.stark.StarkRapidStudy.desktop` and unpin it from the dock.
 
 ### Voice
 
@@ -60,8 +82,16 @@ Speech is made on your own computer by [Kokoro](https://huggingface.co/hexgrad/K
 | `C` | Clip the step as a card. Again to change the card |
 | `Z` | Zoom in and follow the lecture |
 | `M` | Mute |
+| `[` `]` `0` | Slower, faster, normal speed (0.5× to 3×) |
+| `L` | Repeat this step forever |
+| `T` | Hide or show the side panel |
+| `F` | Full screen |
+| `+` `-` | Bigger or smaller captions |
+| `?` | Show all keys |
 
 Click any part of the page to jump to where it is explained.
+
+The **Options** menu in the player header holds the quieter choices: volume, how strongly the rest of the page is dimmed, caption size, repeating a step, and pausing at the end of each page instead of turning it automatically. All of them are remembered. The side panel lists every step on the page so you can jump straight to one, and **Notes** downloads everything prepared so far.
 
 | In revision | |
 |---|---|
@@ -125,4 +155,4 @@ AI models are poor at saying *where* something is on a page. So the app finds ev
 PYTHONPATH= uv run pytest
 ```
 
-They use a pretend teacher and voice, so they need no account. `PYTHONPATH=` keeps out packages that other software, such as ROS, adds for a different Python version.
+Over 100 tests use a pretend teacher and voice, so they need no account. `PYTHONPATH=` keeps out packages that other software, such as ROS, adds for a different Python version.
