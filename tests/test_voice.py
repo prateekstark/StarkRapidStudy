@@ -20,3 +20,15 @@ def test_figures_are_written_out(written, said):
 def test_key_depends_on_text_and_voice():
     assert key("a") == key("a") != key("b")
     assert key("a", "af_heart") != key("a", "am_michael")
+
+
+def test_default_voice_is_the_teaching_voice(monkeypatch):
+    import hashlib
+
+    import app.voice as voice_module
+
+    monkeypatch.delenv("STARKTTS_VOICE", raising=False)
+    assert voice_module.VOICE == "af_bella"
+    expected = hashlib.sha1(f"af_bella\n{voice_module.DELIVERY}\n{speakable('hello')}".encode()).hexdigest()[:20]
+    assert key("hello", "af_bella") == expected
+    assert key("hello", "af_bella") != key("hello", "af_heart")

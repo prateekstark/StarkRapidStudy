@@ -70,6 +70,8 @@ This installs a launcher and a desktop entry and pins **StarkRapidStudy** to the
 
 Speech is made on your own computer by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), through a separate project called StarkTTS. The app looks for it in the folder next to this one, or wherever `STARKTTS_DIR` points. StarkTTS is not published yet. Without it, lectures play as timed captions with no sound.
 
+Lectures use StarkTTS's teaching delivery by default: the clear-voiced `af_bella` at 0.92×, synthesized sentence by sentence with breathing pauses, so it sounds like a teacher pacing a lesson rather than a rushed announcement (~150 instead of ~170 words a minute). Set `STARKTTS_VOICE` to pick another Kokoro voice (for example `af_heart` for a warmer narrator); recordings are keyed by voice and delivery version, so changing either re-records cleanly instead of reusing old audio.
+
 ## Keys
 
 | In a lecture | |

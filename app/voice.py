@@ -11,7 +11,13 @@ from functools import lru_cache
 from pathlib import Path
 
 STARKTTS = Path(os.environ.get("STARKTTS_DIR") or Path(__file__).resolve().parents[2] / "StarkTTS")
-VOICE = "af_heart"
+# Teaching delivery: af_bella enunciates most clearly of the Kokoro voices, spoken
+# a little slower with real pauses between sentences (see StarkTTS TEACHER_*).
+VOICE = os.environ.get("STARKTTS_VOICE", "af_bella")
+TEACHER_SPEED = 0.92
+TEACHER_SENTENCE_PAUSE = 0.22
+TEACHER_CLAUSE_PAUSE = 0.08
+DELIVERY = "teacher-v2"  # part of the recording key: a delivery change re-records instead of reusing old audio
 
 _voice_lock = threading.Lock()
 
@@ -43,7 +49,7 @@ def _engine():
 
 def key(text: str, voice: str = VOICE) -> str:
     """Names the recording of a text, so the same words are never recorded twice."""
-    return hashlib.sha1(f"{voice}\n{speakable(text)}".encode()).hexdigest()[:20]
+    return hashlib.sha1(f"{voice}\n{DELIVERY}\n{speakable(text)}".encode()).hexdigest()[:20]
 
 
 def _indian(match: re.Match) -> str:
@@ -78,7 +84,13 @@ def speak(text: str, out: Path, voice: str = VOICE) -> float:
 
     with _voice_lock:
         engine = _engine()
-        samples = engine.synthesize_text(speakable(text), voice=voice)
+        spoken = speakable(text)
+        try:  # StarkTTS engines with the teaching delivery controls
+            samples = engine.synthesize_text(
+                spoken, voice=voice, speed=TEACHER_SPEED,
+                sentence_pause=TEACHER_SENTENCE_PAUSE, clause_pause=TEACHER_CLAUSE_PAUSE)
+        except TypeError:  # an older StarkTTS without those controls: same voice, slower pace
+            samples = engine.synthesize_text(spoken, voice=voice, speed=TEACHER_SPEED)
     seconds = len(samples) / engine.SAMPLE_RATE
     out.parent.mkdir(parents=True, exist_ok=True)
     wav, tmp = out.with_suffix(".wav"), out.with_suffix(".tmp.mp3")
