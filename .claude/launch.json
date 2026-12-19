@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "rapidstudy",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "-u",
+        "PYTHONPATH",
+        ".venv/bin/python",
+        "-m",
+        "app.server",
+        "--port",
+        "8460"
+      ],
+      "port": 8460
+    }
+  ]
+}
