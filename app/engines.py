@@ -46,6 +46,7 @@ class Job:
     folder: Path  # holds page.png and schema.json
     prompt: str
     model: str
+    effort: str = "medium"  # low | medium | high: how hard the teacher thinks per page
 
 
 def _classify(text: str) -> str:
@@ -127,6 +128,7 @@ def claude(job: Job) -> str | dict:
            "--output-format", "json", "--json-schema", (job.folder / "schema.json").read_text()]
     if job.model:  # empty means the signed-in account's own default model
         cmd += ["--model", job.model]
+    cmd += ["--effort", job.effort]
     out = _command("Claude", cmd, job, stdin=job.prompt + IMAGE_NOTE)
     reply = _json_reply("Claude", out)
     if reply.get("is_error"):
@@ -138,7 +140,8 @@ def claude(job: Job) -> str | dict:
 def codex(job: Job) -> str:
     answer = job.folder / "answer.json"
     cmd = ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
-           "--color", "never", "--output-schema", "schema.json", "-o", str(answer)]
+           "--color", "never", "-c", f"model_reasoning_effort={job.effort}",
+           "--output-schema", "schema.json", "-o", str(answer)]
     if job.model:
         cmd += ["-m", job.model]
     _command("ChatGPT (codex)", [*cmd, "-i", "page.png", "--", "-"], job, stdin=job.prompt)
@@ -150,6 +153,7 @@ def antigravity(job: Job) -> str | dict:
            "--print-timeout", f"{TIMEOUT}s"]
     if job.model:
         cmd += ["--model", job.model]
+    cmd += ["--effort", job.effort]
     reply = _json_reply("Antigravity", _command("Antigravity", [*cmd, "-p", job.prompt + IMAGE_NOTE], job))
     return reply.get("structured_output") or reply.get("result") or reply.get("response") or reply
 
@@ -183,6 +187,7 @@ def openrouter(job: Job) -> str:
     image = base64.b64encode((job.folder / "page.png").read_bytes()).decode()
     body = {
         "model": model,
+        "reasoning": {"effort": job.effort},
         "provider": {"max_price": {"prompt": 0, "completion": 0}},
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
@@ -381,15 +386,15 @@ def build_prompt(lines: list[Line], mode: str) -> str:
     return f"{teacher}\n{pace}\n# Lines on this page\n\n{as_prompt(lines)}\n"
 
 
-def _explain_with(ask, folder: Path, prompt: str, model: str, lines: list[Line]) -> lecture.Page:
+def _explain_with(ask, folder: Path, prompt: str, model: str, lines: list[Line], effort: str) -> lecture.Page:
     try:
-        return lecture.parse(ask(Job(folder, prompt, model)), lines)
+        return lecture.parse(ask(Job(folder, prompt, model, effort)), lines)
     except lecture.LectureError as exc:
         again = f"{prompt}\n# Your last answer could not be used\n\n{exc}\nAnswer again and fix this.\n"
-        return lecture.parse(ask(Job(folder, again, model)), lines)
+        return lecture.parse(ask(Job(folder, again, model, effort)), lines)
 
 
-def explain(engine: str, image: Path, lines: list[Line], mode: str = "full", model: str = "") -> lecture.Page:
+def explain(engine: str, image: Path, lines: list[Line], mode: str = "full", model: str = "", effort: str = "medium") -> lecture.Page:
     """Explain one page. An unusable answer is sent back once, with the reason.
 
     Free OpenRouter models are individually rate-limited upstream, so when the
@@ -397,10 +402,14 @@ def explain(engine: str, image: Path, lines: list[Line], mode: str = "full", mod
     OpenCode's free models share one allowance, so rotating there would not help.
     """
     chosen = ENGINES[engine]
+    if effort not in ("low", "medium", "high"):
+        raise EngineError(f"Unknown effort {effort!r}. Choose low, medium or high.")
     model = check_model(engine, model)
     if not chosen.installed:
         raise EngineError(f"{chosen.label} is not installed.", "missing")
     _check_connection(chosen)
+    # Effort is honoured by Claude, ChatGPT (codex), Antigravity and OpenRouter.
+    # OpenCode's free models and Gemini choose their own; nothing to pass there.
     candidates = [model]
     if engine == "openrouter":
         candidates += [m for m in chosen.models if m != model]
@@ -412,7 +421,7 @@ def explain(engine: str, image: Path, lines: list[Line], mode: str = "full", mod
         last: EngineError | None = None
         for candidate in candidates:
             try:
-                return _explain_with(chosen.ask, folder, prompt, candidate, lines)
+                return _explain_with(chosen.ask, folder, prompt, candidate, lines, effort)
             except EngineError as exc:
                 if exc.kind != "limit":
                     raise

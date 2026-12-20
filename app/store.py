@@ -19,6 +19,8 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, pages INTEGER NOT NULL,
     first INTEGER NOT NULL, last INTEGER NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+    voice TEXT NOT NULL DEFAULT 'heart',
+    effort TEXT NOT NULL DEFAULT 'medium',
     mode TEXT NOT NULL,
     page INTEGER NOT NULL, step INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL, opened REAL NOT NULL
@@ -48,7 +50,7 @@ CREATE INDEX IF NOT EXISTS highlights_by_page ON highlights (doc, page);
 CREATE INDEX IF NOT EXISTS cards_by_page ON cards (doc, page);
 """
 _LINES = TypeAdapter(list[Line])
-EDITABLE = {"name", "first", "last", "engine", "model", "mode", "page", "step", "started", "opened"}
+EDITABLE = {"name", "first", "last", "engine", "model", "voice", "effort", "mode", "page", "step", "started", "opened"}
 
 
 class Store:
@@ -61,6 +63,10 @@ class Store:
             columns = {r[1] for r in db.execute("PRAGMA table_info(documents)")}
             if "model" not in columns:  # a database from before per-document models
                 db.execute("ALTER TABLE documents ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            if "voice" not in columns:  # a database from before per-document voices
+                db.execute("ALTER TABLE documents ADD COLUMN voice TEXT NOT NULL DEFAULT 'heart'")
+            if "effort" not in columns:  # a database from before per-document effort
+                db.execute("ALTER TABLE documents ADD COLUMN effort TEXT NOT NULL DEFAULT 'medium'")
 
     def _open(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.root / "study.db", timeout=10)
@@ -95,8 +101,8 @@ class Store:
         try:
             shutil.move(pdf, self.pdf(doc))
             self._write(
-                "INSERT INTO documents (id, name, pages, first, last, engine, model, mode, page, created, opened)"
-                " VALUES (?, ?, ?, 1, ?, ?, '', 'quick', 1, ?, ?)",
+                "INSERT INTO documents (id, name, pages, first, last, engine, model, voice, effort, mode, page, created, opened)"
+                " VALUES (?, ?, ?, 1, ?, ?, '', 'heart', 'medium', 'quick', 1, ?, ?)",
                 doc, name, pages, pages, engine, now, now,
             )
         except Exception:

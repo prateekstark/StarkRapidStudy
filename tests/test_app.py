@@ -28,14 +28,14 @@ class World:
     def __init__(self):
         self.asked, self.problem, self.skip, self.silent = [], None, set(), False
 
-    def explain(self, engine, image, lines, mode="full", model=""):
+    def explain(self, engine, image, lines, mode="full", model="", effort="medium"):
         page = int(image.stem)
         self.asked.append((engine, page, mode))
         if self.problem and engine == self.problem[0]:
             raise self.problem[1]
         return page_about(f"page {page}", skip=page in self.skip)
 
-    def speak(self, text, out, voice_name=""):
+    def speak(self, text, out, **kw):  # the lecture voice arrives as kw["voice"]
         if self.silent:
             raise voice.VoiceError("no voice here")
         out.parent.mkdir(exist_ok=True)
@@ -343,6 +343,7 @@ def test_a_database_from_before_models_still_opens(tmp_path):
     from app.store import Store
     store = Store(tmp_path)
     assert store.document("abc")["model"] == ""
+    assert (store.document("abc")["voice"], store.document("abc")["effort"]) == ("heart", "medium")
     store.update("abc", model="opencode/muse-ember-1.1-free")
     assert store.document("abc")["model"].endswith("-free")
 
@@ -423,3 +424,21 @@ def test_build_finishes_without_a_voice_too(client, world):
     client.post(f"/api/docs/{doc}/build", json={"mode": "quick"})
     done = _until_doc(client, doc, lambda s: s["build"] is None and s["completion"]["quick"]["done"] == 5)
     assert done["completion"]["quick"]["pct"] == 100
+
+
+def test_voice_and_effort_are_kept_per_document(client):
+    doc = add(client)
+    assert (doc["voice"], doc["effort"]) == ("heart", "medium")
+    assert client.patch(f"/api/docs/{doc['id']}", json={"voice": "other"}).status_code == 422
+    assert client.patch(f"/api/docs/{doc['id']}", json={"effort": "turbo"}).status_code == 422
+    saved = client.patch(f"/api/docs/{doc['id']}", json={"voice": "michael", "effort": "low"}).json()
+    assert (saved["voice"], saved["effort"]) == ("michael", "low")
+    voices = client.get("/api/voices").json()
+    assert [v["id"] for v in voices] == ["heart", "michael"]
+
+
+def test_recordings_use_the_documents_voice(client):
+    doc = add(client)["id"]
+    client.patch(f"/api/docs/{doc}", json={"voice": "michael"})
+    state = until(client, doc, voiced)
+    assert state["steps"][0]["audio"].endswith(f"/{voice.key('About page 1', 'michael')}.mp3")

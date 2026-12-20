@@ -222,3 +222,43 @@ def test_popular_free_models_lead_the_opencode_list(tmp_path, monkeypatch):
 ])
 def test_model_labels_are_readable(model, label):
     assert engines.model_label(model) == label
+
+
+def test_claude_and_codex_receive_the_effort(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_command(name, cmd, job, stdin=None):
+        seen[name] = cmd
+        return json.dumps({"is_error": False, "structured_output": {"title": "T", "skip": True, "steps": []}})
+
+    monkeypatch.setattr(engines, "_command", fake_command)
+    (tmp_path / "schema.json").write_text("{}")
+    engines.claude(engines.Job(tmp_path, "p", "sonnet", "low"))
+    assert seen["Claude"][seen["Claude"].index("--effort") + 1] == "low"
+    engines.codex(engines.Job(tmp_path, "p", "", "high"))
+    assert "model_reasoning_effort=high" in seen["ChatGPT (codex)"]
+
+
+def test_openrouter_sends_the_effort_and_explain_rejects_unknown_ones(tmp_path, monkeypatch):
+    bodies = []
+
+    def fake_post(url, json=None, timeout=None, headers=None):
+        bodies.append(json)
+
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"choices": [{"message": {"content": '{"title":"T","skip":true,"steps":[]}'}}]}
+
+        return Reply()
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    (tmp_path / "page.png").write_bytes(b"png")
+    (tmp_path / "schema.json").write_text("{}")
+    engines.openrouter(engines.Job(tmp_path, "p", "nvidia/nemotron-3.5-super-vl:free", "low"))
+    assert bodies[0]["reasoning"] == {"effort": "low"}
+    with pytest.raises(engines.EngineError, match="effort"):
+        engines.explain("openrouter", tmp_path / "page.png", [], "quick", "", "turbo")

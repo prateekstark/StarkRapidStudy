@@ -65,7 +65,7 @@ export async function library(root) {
         h("div", { class: build ? "prog live" : "prog", role: "img", "aria-label": `${shown} of ${total} pages prepared`, title: `${shown} of ${total} pages prepared` },
           h("span", { style: `width:${total ? Math.round((shown / total) * 100) : 0}%` })),
         h("p", { class: "hint" }, build
-          ? `Building whole lecture: ${build.done} of ${build.total} pages (${build.mode})`
+          ? `Building whole lecture: ${build.done} of ${build.total} pages (${build.mode})${build.working ? ` — page ${build.working.page}, ${build.working.stage}, ${build.working.seconds}s` : ""}`
           : [`${done} of ${range} pages prepared (${total ? Math.round((done / total) * 100) : 0}%)`,
              doc.completion?.full?.done && doc.mode === "quick" ? `full: ${doc.completion.full.done}` : "",
              doc.completion?.quick?.done && doc.mode === "full" ? `quick: ${doc.completion.quick.done}` : ""].filter(Boolean).join(" · "))),
@@ -103,7 +103,7 @@ export async function library(root) {
 }
 
 export async function setup(root, id) {
-  const [doc, engines] = await Promise.all([api(`/docs/${id}`), api("/engines")]);
+  const [doc, engines, voices] = await Promise.all([api(`/docs/${id}`), api("/engines"), api("/voices")]);
   const number = (name) => h("input", { type: "number", name, min: "1", max: String(doc.pages), required: true, value: String(doc[name]), "aria-label": `${name} page` });
   const first = number("first"), last = number("last");
   const picture = h("img", { src: `/api/docs/${id}/pages/${doc.first}.png`, alt: "First page of the lesson" });
@@ -137,7 +137,7 @@ export async function setup(root, id) {
     try {
       await api(`/docs/${id}`, { method: "PATCH", body: {
         name: data.get("name"), first: Number(data.get("first")), last: Number(data.get("last")),
-        engine: data.get("engine"), model: data.get("model"), mode: data.get("mode") } });
+        engine: data.get("engine"), model: data.get("model"), voice: data.get("voice"), effort: data.get("effort"), mode: data.get("mode") } });
       location.hash = `#/play/${id}`;
     } catch (error) {
       message.textContent = error.message;
@@ -151,7 +151,15 @@ export async function setup(root, id) {
       mode("quick", "Quick", "The main points of each page, in a minute or two."),
       mode("full", "Full", "Everything worth learning on each page.")),
     h("div", {}, h("label", { class: "label", for: "engine" }, "Teacher"), engine,
-      h("label", { class: "label", for: "model" }, "Model"), model, engineNote),
+      h("label", { class: "label", for: "model" }, "Model"), model, engineNote,
+      h("label", { class: "label", for: "voice" }, "Voice"),
+      h("select", { name: "voice", id: "voice" }, voices.map((v) => h("option", { value: v.id, selected: v.id === (doc.voice || "heart") }, v.label)),
+        h("small", { class: "hint" }, "Heart is a warm female voice; Michael a warm male. Pages already recorded keep their voice; the rest are made in the chosen one."))),
+    h("div", {}, h("label", { class: "label", for: "effort" }, "Thinking effort"),
+      h("select", { name: "effort", id: "effort" },
+        [["low", "Low — fastest, rougher explanations"], ["medium", "Medium — balanced (default)"], ["high", "High — deepest thinking, slowest"]]
+          .map(([v, label]) => h("option", { value: v, selected: v === (doc.effort || "medium") }, label))),
+      h("small", { class: "hint" }, "How hard the teacher reasons per page. Applies to ChatGPT, Claude, Antigravity and OpenRouter; OpenCode free models and Gemini choose their own.")),
     message,
     h("button", { class: "button main" }, doc.started ? "Continue lecture" : "Start lecture"),
     h("button", { class: "button", type: "button", onclick: async () => {
@@ -160,7 +168,7 @@ export async function setup(root, id) {
       try {
         await api(`/docs/${id}`, { method: "PATCH", body: {
           name: data.get("name"), first: Number(data.get("first")), last: Number(data.get("last")),
-          engine: data.get("engine"), model: data.get("model"), mode: data.get("mode") } });
+          engine: data.get("engine"), model: data.get("model"), voice: data.get("voice"), effort: data.get("effort"), mode: data.get("mode") } });
         await api(`/docs/${id}/build`, { method: "POST", body: { mode: data.get("mode") } });
         message.textContent = "Building the whole lecture in the background — pages are stored as they finish, and the library keeps the progress. You can watch what is ready at any time.";
       } catch (error) { message.textContent = error.message; }

@@ -10,7 +10,7 @@ const saved = {
 };
 
 export async function player(root, id, stillHere, to = {}) {
-  const [doc, engines] = await Promise.all([api(`/docs/${id}`), api("/engines")]);
+  const [doc, engines, voices] = await Promise.all([api(`/docs/${id}`), api("/engines"), api("/voices")]);
   if (!stillHere()) return null;
 
   let page = doc.page;
@@ -76,6 +76,9 @@ export async function player(root, id, stillHere, to = {}) {
   const teacher = h("select", { "aria-label": "Teacher", title: "Who explains the pages that are not ready yet",
     onchange: () => { useEngine(teacher.value); teacher.blur(); } },
     engines.filter((e) => e.installed).map((e) => h("option", { value: e.id }, e.label)));
+  const voiceSelect = h("select", { "aria-label": "Voice", title: "Lecture voice for pages not yet recorded",
+    onchange: () => { useVoice(voiceSelect.value); voiceSelect.blur(); } },
+    voices.map((v) => h("option", { value: v.id, selected: v.id === (doc.voice || "heart") }, v.label)));
 
   const button = (name, label, action) => h("button", { class: "icon", type: "button", title: label, "aria-label": label, onclick: action }, icon(name));
   const backButton = button("back", "Previous step (Left arrow)", () => move(-1));
@@ -120,7 +123,7 @@ export async function player(root, id, stillHere, to = {}) {
       h("span", { class: "title", title: doc.name }, doc.name),
       h("div", { class: "pager" }, button("back", "Previous page (Shift + Left arrow)", () => turn(-1)), pageInput,
         h("span", {}, `of ${doc.last}`), button("next", "Next page (Shift + Right arrow)", () => turn(1))),
-      h("div", { class: "switch", role: "group", "aria-label": "Pace" }, modes), teacher, notesLink, settings),
+      h("div", { class: "switch", role: "group", "aria-label": "Pace" }, modes), teacher, voiceSelect, notesLink, settings),
     stage, board,
     h("footer", { class: "controls" }, h("div", {}, backButton, playButton, nextButton, repeatButton), steps,
       h("div", {}, zoomButton, boardButton, fullButton, muteButton, speeds)));
@@ -303,6 +306,17 @@ export async function player(root, id, stillHere, to = {}) {
     if (value === mode) return;
     mode = value;
     open(page);
+  }
+
+  async function useVoice(value) {
+    try {
+      const savedDoc = await api(`/docs/${id}`, { method: "PATCH", body: { voice: value } });
+      doc.voice = savedDoc?.voice ?? value;
+    } catch (error) {
+      data = { status: "lost", message: error.message };
+    }
+    draw();
+    poll();
   }
 
   async function useEngine(value) {
@@ -698,9 +712,15 @@ export async function player(root, id, stillHere, to = {}) {
         h("details", {}, h("summary", {}, "Details"), data.message));
     }
     if (data.status === "lost") return heading("Connection lost", h("p", {}, data.message));
-    const text = data.status !== "working" ? "It is next in line."
-      : data.stage === "reading" ? "Finding the text on the page."
-      : `${labelOf(engine)} is explaining it. This usually takes about half a minute. ${data.seconds ? `${data.seconds} s so far.` : ""}`;
+    const busy = data.busy;
+    const stale = (data.seconds || 0) > 240
+      ? " This is taking unusually long — some teachers are busy or slow, and a page gives up after about 7 minutes. You can switch teacher above."
+      : "";
+    const text = data.status !== "working"
+      ? busy ? `Waiting its turn — the teacher is busy with page ${busy.page} (${busy.stage}, ${busy.seconds} s so far). Pages are made one at a time, so this one follows next.`
+             : "It is next in line."
+      : data.stage === "reading" ? `Finding the text on the page. ${data.seconds ? `${data.seconds} s so far.` : ""}${stale}`
+      : `${labelOf(engine)} is explaining it${doc.effort ? ` (${doc.effort} effort)` : ""}. This usually takes about half a minute. ${data.seconds ? `${data.seconds} s so far.` : ""}${stale}`;
     heading(`Preparing page ${page}`, h("p", {}, text));
   }
 
@@ -730,6 +750,7 @@ export async function player(root, id, stillHere, to = {}) {
     zoomButton.setAttribute("aria-pressed", String(zoomed()));
     speeds.value = String(speed);
     teacher.value = engine;
+    voiceSelect.value = doc.voice || "heart";
     teacher.title = `Teacher: ${engines.find((e) => e.id === engine)?.label ?? engine}${doc.model ? ` (${doc.model})` : ""}. Pages not ready yet will use it`;
     notesLink.href = `/api/docs/${id}/transcript?mode=${mode}`;
     boardButton.title = theater ? "Show the side panel (T)" : "Hide the side panel (T)";

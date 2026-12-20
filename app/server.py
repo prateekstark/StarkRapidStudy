@@ -41,6 +41,8 @@ class Settings(BaseModel):
     last: int | None = Field(None, ge=1)
     engine: str | None = None
     model: str | None = Field(None, max_length=120)
+    voice: Literal["heart", "michael"] | None = None
+    effort: Literal["low", "medium", "high"] | None = None
     mode: Literal["quick", "full"] | None = None
 
 
@@ -140,7 +142,8 @@ def create_app(data: Path) -> FastAPI:
                       for pace in ("quick", "full")}
         return {**doc, "started": bool(doc["started"]), "finished": store.finished(doc["id"]),
                 "prepared": prepared, "completion": completion,
-                "build": {**build, "done": prepared.get(build["mode"], 0), "total": total} if build else None,
+                "build": {**build, "done": prepared.get(build["mode"], 0), "total": total,
+                          "working": preparer.working_on(doc["id"])} if build else None,
                 "cards": len(store.cards(doc["id"])), "due": store.due(now_ms()).get(doc["id"], 0)}
 
     def need_page(doc: str, page: int) -> dict:
@@ -171,6 +174,10 @@ def create_app(data: Path) -> FastAPI:
                 "models": [{"id": m, "label": engines.model_label(m) if m else "Account default"} for m in models],
             })
         return out
+
+    @app.get("/api/voices")
+    def list_voices():
+        return [{"id": k, "label": voice.LABELS[k]} for k in voice.VOICES]
 
     @app.get("/api/docs")
     def documents():
@@ -219,7 +226,7 @@ def create_app(data: Path) -> FastAPI:
             changes |= {"page": merged["first"], "step": 0}
         if changes:
             store.update(doc, **changes)
-        if "engine" in changes or "model" in settings.model_fields_set:
+        if "engine" in changes or settings.model_fields_set & {"model", "voice", "effort"}:
             preparer.retry(doc)
         return public(store.document(doc))
 
@@ -260,7 +267,7 @@ def create_app(data: Path) -> FastAPI:
         boxes = {l.id: l.box for l in lines}
         steps = []
         for step in lecture.steps:
-            key = voice.key(step.narration)
+            key = voice.key(step.narration, found.get("voice") or "heart")
             steps.append({
                 **step.model_dump(exclude={"line_ids"}),
                 "text": " ".join(l.text for l in lines if l.id in set(step.line_ids)),

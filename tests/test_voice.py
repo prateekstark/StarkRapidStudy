@@ -22,13 +22,16 @@ def test_key_depends_on_text_and_voice():
     assert key("a", "af_heart") != key("a", "am_michael")
 
 
-def test_default_voice_is_the_teaching_voice(monkeypatch):
+def test_two_lecture_voices_with_natural_delivery(monkeypatch):
     import hashlib
 
     import app.voice as voice_module
 
     monkeypatch.delenv("STARKTTS_VOICE", raising=False)
-    assert voice_module.VOICE == "af_bella"
-    expected = hashlib.sha1(f"af_bella\n{voice_module.DELIVERY}\n{speakable('hello')}".encode()).hexdigest()[:20]
-    assert key("hello", "af_bella") == expected
-    assert key("hello", "af_bella") != key("hello", "af_heart")
+    assert voice_module.VOICES == {"heart": "af_heart", "michael": "am_michael"}
+    assert voice_module.TEACHER_SPEED == 1.0
+    assert voice_module.resolve("michael") == "am_michael"
+    assert voice_module.resolve("af_bella") == "af_bella"  # raw Kokoro names still work
+    expected = hashlib.sha1(f"af_heart\n{voice_module.DELIVERY}\n{speakable('hello')}".encode()).hexdigest()[:20]
+    assert key("hello", "heart") == expected
+    assert key("hello", "heart") != key("hello", "michael")  # each voice records separately
