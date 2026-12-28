@@ -286,7 +286,10 @@ def test_engines_list_only_free_models_for_the_free_engines(client):
         assert engines._free_opencode_model(model["id"]), model
     for model in engines_by_id["openrouter"]["models"]:
         assert model["id"].endswith(":free")
+    for model in engines_by_id["nvidia"]["models"]:
+        assert model["id"] in engines.NVIDIA_MODELS, model
     assert engines_by_id["opencode"]["default_model"].endswith("-free")
+    assert engines_by_id["nvidia"]["default_model"] == engines.NVIDIA_MODELS[0]
     assert "sonnet" in [m["id"] for m in engines_by_id["claude"]["models"]]
 
 
@@ -299,6 +302,9 @@ def test_a_paid_model_cannot_be_saved_but_a_free_one_can(client):
     # Changing teacher without a model falls back to that teacher's free default.
     switched = client.patch(f"/api/docs/{doc}", json={"engine": "openrouter"}).json()
     assert switched["model"].endswith(":free")
+    # NVIDIA accepts only its listed vision models, and defaults to Super VL.
+    assert client.patch(f"/api/docs/{doc}", json={"engine": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b"}).status_code == 422
+    assert client.patch(f"/api/docs/{doc}", json={"engine": "nvidia"}).json()["model"] == engines.NVIDIA_MODELS[0]
 
 
 def test_document_can_be_renamed(client):
@@ -442,3 +448,44 @@ def test_recordings_use_the_documents_voice(client):
     client.patch(f"/api/docs/{doc}", json={"voice": "michael"})
     state = until(client, doc, voiced)
     assert state["steps"][0]["audio"].endswith(f"/{voice.key('About page 1', 'michael')}.mp3")
+
+
+def test_the_library_can_see_why_explaining_stopped(client, world):
+    assert add(client)["trouble"] is None
+    world.problem = ("codex", engines.EngineError("usage limit", "limit"))
+    doc = add(client)["id"]
+    state = until(client, doc, lambda s: s["status"] == "trouble")
+    listed = client.get(f"/api/docs/{doc}").json()
+    assert listed["trouble"]["kind"] == "limit"
+    assert listed["trouble"]["page"] == state["page"]
+    assert "usage limit" in listed["trouble"]["message"]
+
+
+# ------------------------------------------------------- health and restart
+def test_health_answers_without_touching_the_database(client):
+    assert client.get("/api/health").json() == {"ok": True}
+
+
+def test_the_restart_button_replaces_the_server_process(client, monkeypatch):
+    calls = []
+
+    class FakeTimer:
+        def __init__(self, interval, fn):
+            self.fn = fn
+
+        def start(self):
+            self.fn()
+
+    monkeypatch.setattr(server.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(server.os, "chdir", lambda path: calls.append(("chdir", path)))
+    monkeypatch.setattr(server.os, "execv", lambda path, argv: calls.append(("execv", path, argv)))
+    monkeypatch.setattr(engines, "stop_all", lambda: calls.append("stopped"))
+    reply = client.post("/api/restart")
+    assert reply.status_code == 200 and reply.json() == {"status": "restarting"}
+    assert calls[0] == "stopped"  # engine subprocesses outlive the process; they go first
+    assert calls[1] == ("chdir", server.ROOT)
+    assert calls[2][0] == "execv"
+    argv = calls[2][2]
+    assert argv[:3] == [server.sys.executable, "-m", "app.server"]
+    assert argv[argv.index("--port") + 1] == "8460"
+    assert argv[argv.index("--data") + 1] == str(client.app.state.data.resolve())

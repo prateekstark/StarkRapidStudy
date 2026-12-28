@@ -38,6 +38,23 @@ export function icon(name) {
   return svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: PATHS[name] }));
 }
 
+/** Seconds as a clock: 4:05, or 1:02:09 past an hour. */
+export function clock(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  const hours = Math.floor(s / 3600), minutes = Math.floor((s % 3600) / 60), rest = s % 60;
+  const two = (n) => String(n).padStart(2, "0");
+  return hours ? `${hours}:${two(minutes)}:${two(rest)}` : `${minutes}:${two(rest)}`;
+}
+
+/** Seconds in words: 45 s, 12 min, 1 h 05 min. */
+export function spoken(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  if (s < 60) return `${s} s`;
+  const minutes = Math.round(s / 60);
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")} min`;
+}
+
 /** A button that deletes something. The first click only asks. */
 export function removeButton(question, action) {
   let timer = 0;

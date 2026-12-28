@@ -219,6 +219,8 @@ def test_popular_free_models_lead_the_opencode_list(tmp_path, monkeypatch):
     ("opencode/deepseek-v4.1-flash-free", "Deepseek V4.1 Flash (free)"),
     ("opencode/nemotron-3.5-super-vl-free", "Nemotron 3.5 Super VL (free)"),
     ("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (free)"),
+    ("nvidia/nemotron-3.5-super-vl-120b-a12b", "Nemotron 3.5 Super VL 120B A12B (free)"),
+    ("qwen/qwen4-35b-a3b", "Qwen4 35B A3B (free)"),
 ])
 def test_model_labels_are_readable(model, label):
     assert engines.model_label(model) == label
@@ -262,3 +264,212 @@ def test_openrouter_sends_the_effort_and_explain_rejects_unknown_ones(tmp_path, 
     assert bodies[0]["reasoning"] == {"effort": "low"}
     with pytest.raises(engines.EngineError, match="effort"):
         engines.explain("openrouter", tmp_path / "page.png", [], "quick", "", "turbo")
+
+
+def _fake_nvidia_client(lines=(), status=200, body=b"", seen=None):
+    """Stands in for httpx.Client: records the request and replays a fake event stream."""
+
+    class Reply:
+        status_code = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return body
+
+        def iter_lines(self):
+            return iter(lines)
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            if seen is not None:
+                seen.append((url, json, headers))
+            return Reply()
+
+    return Client
+
+
+def _lecture_stream():
+    answer = '{"title":"T","skip":true,"steps":[]}'
+    return [f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}"
+            for piece in (answer[:12], answer[12:])] + ["data: [DONE]"]
+
+
+def test_nvidia_refuses_models_outside_the_free_vision_list_before_sending(monkeypatch):
+    monkeypatch.setattr("httpx.Client", lambda **k: pytest.fail("a request was sent"))
+    # A real model on the account, but text only: no eyes for the page.
+    with pytest.raises(engines.EngineError, match="not one of the free NVIDIA vision models"):
+        engines.nvidia(engines.Job(Path("."), "prompt", "nvidia/nemotron-3-ultra-550b-a55b"))
+    with pytest.raises(engines.EngineError, match="not one of the free NVIDIA vision models"):
+        engines.check_model("nvidia", "meta/llama-3.3-70b-instruct")
+
+
+def test_nvidia_sends_the_image_the_prompt_and_collects_the_stream(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("httpx.Client", _fake_nvidia_client(lines=_lecture_stream(), seen=seen))
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    (tmp_path / "page.png").write_bytes(b"png")
+    (tmp_path / "schema.json").write_text("{}")
+    job = engines.Job(tmp_path, "explain this", engines.NVIDIA_MODELS[0], "low")
+    assert engines.nvidia(job) == '{"title":"T","skip":true,"steps":[]}'
+    url, body, headers = seen[0]
+    assert url == engines.NVIDIA_URL
+    assert headers["Authorization"] == "Bearer test-key"
+    assert body["model"] == engines.NVIDIA_MODELS[0]
+    assert body["stream"] is True  # long answers are dropped by the gateway unless they stream
+    assert body["reasoning_effort"] == "none"  # low effort means no reasoning tokens
+    parts = body["messages"][0]["content"]
+    assert [p["type"] for p in parts] == ["image_url", "text"]
+    assert parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "explain this" in parts[1]["text"]
+
+
+def test_nvidia_only_gives_super_vl_a_reasoning_mode(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("httpx.Client", _fake_nvidia_client(lines=_lecture_stream(), seen=seen))
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    (tmp_path / "page.png").write_bytes(b"png")
+    (tmp_path / "schema.json").write_text("{}")
+    engines.nvidia(engines.Job(tmp_path, "p", "qwen/qwen4-35b-a3b", "high"))
+    assert "reasoning_effort" not in seen[0][1]  # its schema has no such field; it chooses its own
+
+
+def test_nvidia_gives_up_on_a_stream_that_stalls():
+    import time
+
+    class Reply:  # the only thing _nvidia_stream uses
+        def iter_lines(self):
+            return iter(_lecture_stream())
+
+    with pytest.raises(engines.EngineError) as caught:
+        engines._nvidia_stream(Reply(), time.monotonic() - 1)  # a deadline already past
+    assert caught.value.kind == "limit"
+    assert "took longer" in str(caught.value)
+
+
+def test_nvidia_reports_a_busy_model_as_a_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr("httpx.Client", _fake_nvidia_client(status=429, body=b"Rate limit reached"))
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    (tmp_path / "page.png").write_bytes(b"png")
+    (tmp_path / "schema.json").write_text("{}")
+    with pytest.raises(engines.EngineError) as caught:
+        engines.nvidia(engines.Job(tmp_path, "p", engines.NVIDIA_MODELS[0]))
+    assert caught.value.kind == "limit"
+    assert "Rate limit reached" in str(caught.value)
+
+
+def test_nvidia_without_a_key_says_so_before_sending(tmp_path, monkeypatch):
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.setattr(engines, "KEY_FILE", tmp_path / "absent.env")
+    monkeypatch.setattr("httpx.Client", lambda **k: pytest.fail("a request was sent"))
+    (tmp_path / "page.png").write_bytes(b"png")
+    (tmp_path / "schema.json").write_text("{}")
+    with pytest.raises(engines.EngineError) as caught:
+        engines.nvidia(engines.Job(tmp_path, "p", engines.NVIDIA_MODELS[0]))
+    assert caught.value.kind == "signed_out"
+    assert "build.nvidia.com" in str(caught.value)
+
+
+def test_nvidia_default_is_super_vl_and_every_listed_model_is_allowed():
+    assert engines.ENGINES["nvidia"].default_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert engines.check_model("nvidia", "") == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    for model in engines.NVIDIA_MODELS:
+        assert engines.check_model("nvidia", model) == model
+
+
+def test_a_broken_fallback_never_hides_the_chosen_teacher_s_error(tmp_path, monkeypatch):
+    import dataclasses
+
+    tried = []
+
+    def fake_ask(job):
+        tried.append(job.model)
+        if job.model == engines.NVIDIA_MODELS[0]:
+            raise engines.EngineError("screening unavailable", "limit")
+        raise engines.EngineError("Function not found for account", "failed")
+
+    monkeypatch.setattr(engines, "_check_connection", lambda engine: None)
+    monkeypatch.setitem(engines.ENGINES, "nvidia",
+                        dataclasses.replace(engines.ENGINES["nvidia"], ask=fake_ask))
+    image = tmp_path / "page.png"
+    image.write_bytes(b"png")
+    with pytest.raises(engines.EngineError) as caught:
+        engines.explain("nvidia", image, [], "quick", engines.NVIDIA_MODELS[0])
+    assert caught.value.kind == "limit"
+    assert "screening unavailable" in str(caught.value)
+    assert len(tried) == len(engines.NVIDIA_MODELS)  # every spare was passed over
+
+
+def test_the_chosen_model_with_a_real_problem_is_reported_directly(tmp_path, monkeypatch):
+    import dataclasses
+
+    tried = []
+
+    def fake_ask(job):
+        tried.append(job.model)
+        raise engines.EngineError("signed out", "signed_out")
+
+    monkeypatch.setattr(engines, "_check_connection", lambda engine: None)
+    monkeypatch.setitem(engines.ENGINES, "nvidia",
+                        dataclasses.replace(engines.ENGINES["nvidia"], ask=fake_ask))
+    image = tmp_path / "page.png"
+    image.write_bytes(b"png")
+    with pytest.raises(engines.EngineError) as caught:
+        engines.explain("nvidia", image, [], "quick", engines.NVIDIA_MODELS[0])
+    assert caught.value.kind == "signed_out"
+    assert tried == [engines.NVIDIA_MODELS[0]]  # no spare is tried for the chosen teacher's own problem
+
+
+def test_a_capped_opencode_model_falls_through_to_the_next_free_one(tmp_path, monkeypatch):
+    import dataclasses
+
+    tried = []
+
+    def fake_ask(job):
+        tried.append(job.model)
+        if job.model == engines.OPENCODE_MODELS[0]:
+            raise engines.EngineError("Free usage limit reached.", "limit")
+        return {"title": "T", "skip": True, "steps": []}
+
+    monkeypatch.setattr(engines, "_check_connection", lambda engine: None)
+    monkeypatch.setitem(engines.ENGINES, "opencode",
+                        dataclasses.replace(engines.ENGINES["opencode"], ask=fake_ask))
+    image = tmp_path / "page.png"
+    image.write_bytes(b"png")
+    page = engines.explain("opencode", image, [], "quick", engines.OPENCODE_MODELS[0])
+    assert page.title == "T"
+    assert tried == list(engines.OPENCODE_MODELS[:2])
+
+
+def test_a_busy_nvidia_model_falls_through_to_the_next_free_one(tmp_path, monkeypatch):
+    import dataclasses
+
+    tried = []
+
+    def fake_ask(job):
+        tried.append(job.model)
+        if job.model == engines.NVIDIA_MODELS[0]:
+            raise engines.EngineError("upstream busy", "limit")
+        return {"title": "T", "skip": True, "steps": []}
+
+    monkeypatch.setattr(engines, "_check_connection", lambda engine: None)
+    monkeypatch.setitem(engines.ENGINES, "nvidia",
+                        dataclasses.replace(engines.ENGINES["nvidia"], ask=fake_ask))
+    image = tmp_path / "page.png"
+    image.write_bytes(b"png")
+    page = engines.explain("nvidia", image, [], "quick", engines.NVIDIA_MODELS[0])
+    assert page.title == "T"
+    assert tried == list(engines.NVIDIA_MODELS[:2])

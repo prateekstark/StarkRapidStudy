@@ -14,9 +14,13 @@ It also works on pages that are only pictures, such as mind maps and scans. The 
 - **Separates its own knowledge from your notes.** Anything the AI adds is shown under "Not in the PDF". Figures that are not in the lines it points to are flagged.
 - **Keeps what you choose.** One key highlights or clips a step. Drag over any part of the page to clip it with its picture.
 - **Brings it back.** Cards return after growing gaps, and each one can show the exact spot it came from.
-- **Downloads as notes.** Any prepared page can be exported as one readable notes file, in page order.
+- **Downloads as notes or a full study guide.** Export prepared pages as Markdown notes, or a complete **Study Guide** including your highlights, flashcards, and tutor Q&A log.
 - **Builds the whole PDF in the background.** Every page is explained, recorded and stored lazily, with completion kept on each document — then it plays instantly, anytime, even offline.
-- **Costs nothing extra.** It uses the AI account you are already signed in to, and refuses paid API use. The free engines cannot even be given a paid model.
+- **Interactive Ask the Tutor.** Ask follow-up doubts on any page right beside the lecture (with quick-prompt chips like *Explain this simpler*, *Prelims trap?*, *Mains angle*). Conversations persist in SQLite, and any answer can be saved as a flashcard in one click.
+- **Practice Quizzes.** Generate UPSC-style multiple-choice quizzes for any page using your free teacher model. Quizzes are cached offline, scored instantly with explanations, logged to your stats, and any question can be saved as a card.
+- **Captain's Voyage Log.** Track your daily study streak, today's activity, cards due, mastered cards, average quiz score, and a 7-day activity spark chart right in the library.
+- **Pirates of the Caribbean Theme.** Midnight sea & brass compass gold palette, serif nautical headings, custom compass emblem, tabbed tutor sidebar, and filterable **Treasure Chest** revision screen (`All`, `Due`, `Prelims`, `Mains`, `Both` + live search).
+- **Costs nothing extra.** It uses the AI account you are already signed in to, and refuses paid API use. The free engines cannot even be given a paid model. See [docs/UPGRADE_OPTIONS.md](docs/UPGRADE_OPTIONS.md) (or click **Free vs Paid** in the app) for optional paid alternatives.
 
 ## Start
 
@@ -35,11 +39,12 @@ You also need at least one teacher, signed in:
 | Antigravity | `agy` | Good, but 2 to 3 minutes a page |
 | Gemini | `gemini` | Did not answer on the test computer |
 | OpenRouter | `OPENROUTER_API_KEY` | Only models ending in `:free`, which were often busy |
+| NVIDIA | `NVIDIA_API_KEY` | Free vision models from build.nvidia.com, checked to see the page; Super VL is the default |
 | OpenCode | `opencode` | Only free models (`*-free`, or OpenRouter `:free` through OpenCode); Muse Ember did a full page in ~40 s, but the free allowance is small and runs out |
 
-Every teacher runs on a plan you already have or at zero price. Command line teachers get no API keys, so they cannot fall back to paid API billing. OpenRouter and OpenCode are checked twice — when you pick a model and again before anything is sent — and a paid model is refused. OpenCode runs with every tool denied except reading the folder that holds only that page's image, so instructions hidden in a PDF cannot make it run anything.
+Every teacher runs on a plan you already have or at zero price. Command line teachers get no API keys, so they cannot fall back to paid API billing. OpenRouter, OpenCode and NVIDIA are checked twice — when you pick a model and again before anything is sent — and a model outside the free list is refused. NVIDIA lists only models that can see the page image, and its key stays on your computer; a free one is at build.nvidia.com, set as `NVIDIA_API_KEY` in the environment or in `~/.config/secrets/api-keys.env`. When a busy NVIDIA or OpenCode model reports its limit, the next free one on the list is tried (verified live: DeepSeek answered while Muse Ember was capped, and Muse Ember worked again minutes later — the limits are per model, with short windows). OpenCode runs with every tool denied except reading the folder that holds only that page's image, so instructions hidden in a PDF cannot make it run anything.
 
-You can also choose **thinking effort** per document — Low (fastest, rougher), Medium (balanced, default) or High (deepest, slowest). It is passed to ChatGPT, Claude, Antigravity and OpenRouter; OpenCode's free models and Gemini choose their own effort, so the setting is noted but not applied there. Generation is one page at a time in the background, and the player always says what the teacher is doing right now (reading, explaining, how many seconds — and if it is busy with another document's page, it says so instead of a bare “waiting”). Each page is logged with its engine, model and effort in the server log.
+You can also choose **thinking effort** per document — Low (fastest, rougher), Medium (balanced, default) or High (deepest, slowest). It is passed to ChatGPT, Claude, Antigravity, OpenRouter and NVIDIA's Super VL (as its reasoning mode: none, low or high); OpenCode's free models, Gemini and the other NVIDIA models choose their own effort, so the setting is noted but not applied there. Generation is one page at a time in the background, and the player always says what the teacher is doing right now (reading, explaining, how many seconds — and if it is busy with another document's page, it says so instead of a bare “waiting”). Each page is logged with its engine, model and effort in the server log.
 
 After choosing a teacher you can also choose its model: your account's default, or for Claude `sonnet`/`opus`/`haiku`/`fable`, for Gemini `auto`/`gemini-2.5-pro` and its flash models, and for the free engines any of their free models OpenCode currently offers. Commercial app plans (ChatGPT, Claude Pro, Gemini Pro and the like) are used through their own signed-in command line tools, never through an API key.
 

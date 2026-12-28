@@ -23,9 +23,27 @@ export async function revise(root, only) {
     stop = null;
     const { due, cards, highlights, docs } = await api(path);
     const next = Math.min(...cards.map((c) => c.due));
-    const status = due.length ? `${many(due.length, "card is", "cards are")} waiting.`
-      : cards.length ? `All done for now. The next card comes back in ${wait(next - Date.now())}.`
-      : "Nothing kept yet. In a lecture, press C to keep a step as a card, or drag over any part of the page.";
+    const status = due.length ? `${many(due.length, "card is", "cards are")} waiting in the chest.`
+      : cards.length ? `All done for now. The next card returns in ${wait(next - Date.now())}.`
+      : "Nothing kept yet. In a lecture, press C to keep a step as a card, click Save all cards, or drag over any part of the page.";
+
+    let activeFilter = "all";
+    const searchInput = h("input", { type: "search", placeholder: "Search cards & highlights…", "aria-label": "Search revision items", oninput: () => renderFiltered() });
+    const cardsHost = h("div", {});
+    const marksHost = h("div", {});
+    const filters = [
+      ["all", "All"],
+      ["due", `Due (${due.length})`],
+      ["prelims", "Prelims"],
+      ["mains", "Mains"],
+      ["both", "Both"],
+    ];
+    const filterButtons = filters.map(([key, label]) =>
+      h("button", { class: "filter-chip", type: "button", "aria-pressed": String(key === activeFilter), onclick: () => {
+        activeFilter = key;
+        filterButtons.forEach((b, i) => b.setAttribute("aria-pressed", String(filters[i][0] === activeFilter)));
+        renderFiltered();
+      } }, label));
 
     const row = (item, body, extra) => {
       const el = h("li", {}, h("div", {}, ...body,
@@ -42,19 +60,41 @@ export async function revise(root, only) {
       return el;
     };
     const cardRow = (c) => row(c, [h("h2", {}, c.q), c.picture && h("img", { class: "clip", src: `/api/cards/${c.id}/picture.png`, alt: "", loading: "lazy" }),
-      c.a && h("p", { class: "answer" }, c.a)].filter(Boolean), c.due <= Date.now() ? "waiting" : `back in ${wait(c.due - Date.now())}`);
+      c.a && h("p", { class: "answer" }, c.a)].filter(Boolean), [c.tag && c.tag !== "none" ? c.tag.toUpperCase() : "", c.due <= Date.now() ? "waiting" : `back in ${wait(c.due - Date.now())}`].filter(Boolean).join(" · "));
     const markRow = (m) => row(m, [h("h2", { class: "marked" }, m.text || "Part of the page without text")]);
+
+    function renderFiltered() {
+      const q = searchInput.value.trim().toLowerCase();
+      const filteredCards = [...cards].reverse().filter((c) => {
+        if (activeFilter === "due" && c.due > Date.now()) return false;
+        if (["prelims", "mains", "both"].includes(activeFilter) && c.tag !== activeFilter) return false;
+        if (!q) return true;
+        return (c.q || "").toLowerCase().includes(q) || (c.a || "").toLowerCase().includes(q) || (docs[c.doc]?.name || "").toLowerCase().includes(q);
+      });
+      const filteredMarks = [...highlights].reverse().filter((m) => {
+        if (activeFilter !== "all") return false;
+        if (!q) return true;
+        return (m.text || "").toLowerCase().includes(q) || (docs[m.doc]?.name || "").toLowerCase().includes(q);
+      });
+      cardsHost.replaceChildren(...(filteredCards.length ? [
+        h("section", {}, h("h3", {}, many(filteredCards.length, "card", "cards")), h("ul", { class: "kept-list" }, filteredCards.map(cardRow))),
+      ] : cards.length ? [h("p", { class: "hint" }, "No cards match this filter.")] : []));
+      marksHost.replaceChildren(...(filteredMarks.length ? [
+        h("section", {}, h("h3", {}, many(filteredMarks.length, "highlight", "highlights")), h("ul", { class: "kept-list" }, filteredMarks.map(markRow))),
+      ] : []));
+    }
 
     const subject = h("select", { "aria-label": "Subject in StarkStudy" }, ["GS1", "GS2", "GS3", "GS4", "Essay"].map((s) => h("option", {}, s)));
     const written = cards.filter((c) => c.a).length;
     root.replaceChildren(h("main", { class: "sheet revision" },
-      h("a", { class: "button plain", href: only ? "#/revise" : "#/" }, only ? "All revision" : "All documents"),
-      h("h1", {}, only ? `Revise ${docs[only].name}` : "Revision"),
+      h("a", { class: "button plain", href: only ? "#/revise" : "#/" }, only ? "All Treasure" : "Captain's Library"),
+      h("h1", {}, only ? `Treasure: ${docs[only].name}` : "Treasure Chest"),
       h("p", { class: "lead" }, status),
       ...[due.length > 0 && h("button", { class: "button main", type: "button", onclick: () => session(due, docs) }, "Start revising"),
+        (cards.length > 0 || highlights.length > 0) && h("div", { class: "filter-row" }, searchInput, filterButtons),
         message,
-        cards.length > 0 && h("section", {}, h("h3", {}, many(cards.length, "card", "cards")), h("ul", { class: "kept-list" }, [...cards].reverse().map(cardRow))),
-        highlights.length > 0 && h("section", {}, h("h3", {}, many(highlights.length, "highlight", "highlights")), h("ul", { class: "kept-list" }, [...highlights].reverse().map(markRow))),
+        cardsHost,
+        marksHost,
         written > 0 && h("section", { class: "export" }, h("h3", {}, "Take cards to StarkStudy"),
           h("p", {}, "Put the file in StarkStudy's content/incoming folder and build the pack there. Cards whose answer is only a picture stay here. The StarkStudy repository is public, so cards you push to it can be read by anyone."),
           h("div", { class: "row" }, subject, h("button", { class: "button", type: "button", onclick: () => attempt(async () => {
@@ -63,6 +103,7 @@ export async function revise(root, only) {
             h("a", { href: url, download: "rapidstudy-cards.json" }).click();
             setTimeout(() => URL.revokeObjectURL(url), 10_000);
           }) }, `Download ${many(written, "card", "cards")}`)))].filter(Boolean)));
+    renderFiltered();
     scrollTo(0, 0);
   }
 

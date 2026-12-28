@@ -1,12 +1,45 @@
-import { api, h, removeButton } from "./kit.js";
+import { api, h, removeButton, spoken } from "./kit.js";
+import { showUpgrades } from "./upgrades.js";
+
+function lengthLine(doc) {
+  const p = doc.progress;
+  if (!p || !p.estimated_total_seconds) return null;
+  const approx = p.exact ? "" : "~";
+  const parts = [`Lecture ${approx}${spoken(p.estimated_total_seconds)} (${p.mode})`];
+  if (doc.started) parts.push(`${p.pct}% done`, `${approx}${spoken(p.remaining_seconds)} left`);
+  if (!p.complete) parts.push(`estimated from ${p.prepared_pages} of ${p.total_pages} pages`);
+  return h("p", { class: "hint length-line" }, parts.join(" · "));
+}
+
+function renderVoyageLog(stats) {
+  if (!stats) return h("div");
+  const { streak = 0, today = {}, totals = {}, week = [] } = stats;
+  const maxDay = Math.max(1, ...week.map((w) => w.total || 0));
+  const todayTotal = (today.pages || 0) + (today.cards || 0) + (today.quizzes || 0) + (today.questions || 0);
+  const dayLabel = (iso) => new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "narrow" });
+  return h("section", { class: "voyage", "aria-label": "Voyage Log" },
+    h("div", { class: "voyage-top" },
+      h("h2", {}, "Captain's Voyage Log"),
+      h("span", { class: "hint" }, todayTotal ? `Today: ${today.pages || 0} pages · ${today.cards || 0} cards · ${today.quizzes || 0} quizzes · ${today.questions || 0} doubts` : "No study activity logged yet today")),
+    h("div", { class: "voyage-stats" },
+      h("div", { class: "stat-card gold" }, h("strong", {}, `${streak}d`), h("span", {}, "Streak")),
+      h("div", { class: "stat-card teal" }, h("strong", {}, String(totals.due || 0)), h("span", {}, "Cards Due")),
+      h("div", { class: "stat-card" }, h("strong", {}, String(totals.pages_prepared || 0)), h("span", {}, "Pages Ready")),
+      h("div", { class: "stat-card" }, h("strong", {}, totals.avg_quiz_pct !== null && totals.avg_quiz_pct !== undefined ? `${totals.avg_quiz_pct}%` : "—"), h("span", {}, "Quiz Avg")),
+      h("div", { class: "stat-card" }, h("strong", {}, `${totals.mastered || 0}/${totals.cards || 0}`), h("span", {}, "Mastered"))),
+    week.length > 0 && h("div", { class: "week-bars", "aria-label": "Last 7 days study activity" },
+      week.map((w) => h("div", { class: "week-bar", title: `${w.day}: ${w.pages} pages, ${w.cards} cards, ${w.quizzes} quizzes, ${w.questions} doubts` },
+        h("i", { class: w.total > 0 ? "active" : "", style: `height:${w.total > 0 ? Math.max(18, Math.round((w.total / maxDay) * 100)) : 12}%` }),
+        h("small", {}, dayLabel(w.day))))));
+}
 
 export async function library(root) {
   const message = h("p", { class: "error", role: "alert" });
   const list = h("ul", { class: "docs" });
   const input = h("input", { type: "file", accept: "application/pdf,.pdf", onchange: () => add(input.files[0]) });
-  const label = h("strong", {}, "Add a PDF");
+  const label = h("strong", {}, "Chart a PDF");
   const drop = h("label", { class: "drop" },
-    h("div", {}, label, h("span", {}, "Drop it here, or click to choose a file.")), input);
+    h("div", {}, label, h("span", {}, "Drop a study PDF here, or click to pick a file. Always free & private.")), input);
   for (const name of ["dragover", "dragleave", "drop"]) {
     drop.addEventListener(name, (event) => {
       event.preventDefault();
@@ -58,20 +91,30 @@ export async function library(root) {
           title: `Build the whole range in the background (${doc.mode} pace), stored page by page`,
           onclick: async () => { try { await api(`/docs/${doc.id}/build`, { method: "POST", body: { mode: doc.mode } }); refresh(); }
             catch (error) { message.textContent = error.message; } } }, "Build all");
+    const trouble = doc.trouble;
+    const retryButton = trouble && h("button", { class: "button", type: "button",
+      title: "Ask the teacher again. Pages already made stay stored.",
+      onclick: async () => { try { await api(`/docs/${doc.id}/retry`, { method: "POST" }); refresh(); }
+        catch (error) { message.textContent = error.message; } } }, "Retry");
+    const hint = trouble
+      ? `Stopped at page ${trouble.page}: ${trouble.message}`
+      : build
+        ? `Building whole lecture: ${build.done} of ${build.total} pages (${build.mode})${build.working ? ` — page ${build.working.page}, ${build.working.stage}, ${build.working.seconds}s` : ""}`
+        : [`${done} of ${range} pages prepared (${total ? Math.round((done / total) * 100) : 0}%)`,
+           doc.completion?.full?.done && doc.mode === "quick" ? `full: ${doc.completion.full.done}` : "",
+           doc.completion?.quick?.done && doc.mode === "full" ? `quick: ${doc.completion.quick.done}` : ""].filter(Boolean).join(" · ");
     const item = h("li", {},
       h("img", { class: "thumb", src: `/api/docs/${doc.id}/pages/${doc.first}.png`, alt: "", loading: "lazy" }),
       h("div", {}, h("h2", {}, doc.name),
         h("p", {}, doc.started ? `Stopped at page ${doc.page} of ${doc.pages}` : `${doc.pages} ${doc.pages === 1 ? "page" : "pages"}, not started`),
-        h("div", { class: build ? "prog live" : "prog", role: "img", "aria-label": `${shown} of ${total} pages prepared`, title: `${shown} of ${total} pages prepared` },
+        h("div", { class: build && !trouble ? "prog live" : "prog", role: "img", "aria-label": `${shown} of ${total} pages prepared`, title: `${shown} of ${total} pages prepared` },
           h("span", { style: `width:${total ? Math.round((shown / total) * 100) : 0}%` })),
-        h("p", { class: "hint" }, build
-          ? `Building whole lecture: ${build.done} of ${build.total} pages (${build.mode})${build.working ? ` — page ${build.working.page}, ${build.working.stage}, ${build.working.seconds}s` : ""}`
-          : [`${done} of ${range} pages prepared (${total ? Math.round((done / total) * 100) : 0}%)`,
-             doc.completion?.full?.done && doc.mode === "quick" ? `full: ${doc.completion.full.done}` : "",
-             doc.completion?.quick?.done && doc.mode === "full" ? `quick: ${doc.completion.quick.done}` : ""].filter(Boolean).join(" · "))),
-      h("div", { class: "actions" }, remove, buildButton,
+        h("p", { class: "hint" }, hint),
+        lengthLine(doc)),
+      h("div", { class: "actions" }, remove, buildButton, retryButton,
         doc.due > 0 && h("a", { class: "button", href: `#/revise/${doc.id}` }, `Revise ${doc.due}`),
-        done > 0 && h("a", { class: "button", href: `/api/docs/${doc.id}/transcript?mode=${doc.mode}` }, "Notes"),
+        done > 0 && h("a", { class: "button", href: `/api/docs/${doc.id}/transcript?mode=${doc.mode}&include=all`, title: "Download notes, highlights, flashcards and tutor Q&A" }, "Study Guide"),
+        done > 0 && h("a", { class: "button plain", href: `/api/docs/${doc.id}/transcript?mode=${doc.mode}` }, "Notes"),
         doc.started && h("a", { class: "button", href: `#/setup/${doc.id}` }, "Change"),
         h("a", { class: "button main", href: open }, doc.started ? "Continue" : "Set up")));
     return item;
@@ -90,15 +133,54 @@ export async function library(root) {
       }, 3000);
     }
   }
+  const voyageHost = h("div", {});
   async function refresh() {
-    try { docs = await api("/docs"); renderList(); }
+    try {
+      const [docData, statData] = await Promise.all([api("/docs"), api("/stats").catch(() => null)]);
+      docs = docData;
+      voyageHost.replaceChildren(renderVoyageLog(statData));
+      renderList();
+    }
     catch (error) { message.textContent = error.message; }
   }
-  const search = h("input", { type: "search", placeholder: "Search documents…", "aria-label": "Search documents",
+  const search = h("input", { type: "search", placeholder: "Search charts & PDFs…", "aria-label": "Search documents",
     oninput: () => renderList() });
+  // Two clicks, like the remove buttons: the first only asks.
+  const restart = h("button", { class: "button plain", type: "button",
+    title: "Replace the server with a fresh process, so code changes take effect. Stored pages stay; builds resume where they stopped.",
+    onclick: () => {
+      if (!restart.dataset.armed) {
+        restart.dataset.armed = "1";
+        restart.textContent = "Restart server?";
+        setTimeout(() => { if (!restart.disabled) { delete restart.dataset.armed; restart.textContent = "Restart"; } }, 4000);
+        return;
+      }
+      delete restart.dataset.armed;
+      restart.disabled = true;
+      restart.textContent = "Restarting…";
+      (async () => {
+        try { await api("/restart", { method: "POST" }); } catch { /* it may already be on its way out */ }
+        for (let i = 0; i < 60; i++) {  // up to 30 s for the fresh process to answer
+          await new Promise((r) => setTimeout(r, 500));
+          try { await api("/health"); location.reload(); return; } catch { /* not back yet */ }
+        }
+        restart.disabled = false;
+        restart.textContent = "Restart";
+        message.textContent = "The server did not come back. Start it with ./run.sh or the dock icon.";
+      })();
+    } }, "Restart");
   root.replaceChildren(h("main", { class: "sheet" },
-    h("header", { class: "top" }, h("h1", {}, "What are you studying?"), h("a", { class: "button", href: "#/revise" }, "Revision")),
-    drop, search, message, list));
+    h("header", { class: "top" },
+      h("div", { class: "brand-head" },
+        h("img", { class: "compass-mark", src: "icon.svg", alt: "" }),
+        h("div", {},
+          h("h1", {}, "The Captain's Library"),
+          h("p", { class: "brand-sub" }, "Narrated PDF Tutor · Free Edition"))),
+      h("div", { class: "actions" },
+        h("button", { class: "button plain", type: "button", onclick: showUpgrades, title: "See what is free now and optional paid upgrades" }, "Free vs Paid"),
+        restart,
+        h("a", { class: "button", href: "#/revise" }, "Treasure Chest"))),
+    voyageHost, drop, search, message, list));
   await refresh();
 }
 
@@ -159,7 +241,7 @@ export async function setup(root, id) {
       h("select", { name: "effort", id: "effort" },
         [["low", "Low — fastest, rougher explanations"], ["medium", "Medium — balanced (default)"], ["high", "High — deepest thinking, slowest"]]
           .map(([v, label]) => h("option", { value: v, selected: v === (doc.effort || "medium") }, label))),
-      h("small", { class: "hint" }, "How hard the teacher reasons per page. Applies to ChatGPT, Claude, Antigravity and OpenRouter; OpenCode free models and Gemini choose their own.")),
+      h("small", { class: "hint" }, "How hard the teacher reasons per page. Applies to ChatGPT, Claude, Antigravity, OpenRouter and NVIDIA (as its reasoning mode); OpenCode free models and Gemini choose their own.")),
     message,
     h("button", { class: "button main" }, doc.started ? "Continue lecture" : "Start lecture"),
     h("button", { class: "button", type: "button", onclick: async () => {

@@ -86,6 +86,12 @@ class Preparer:
             busy = self._busy()
             return busy if busy and busy["doc"] == doc else None
 
+    def trouble_for(self, doc: str) -> dict | None:
+        """Why explaining stopped for this document, if it has (so the library can say so, not just freeze)."""
+        with self.change:
+            trouble = self.trouble.get(doc)
+            return dict(trouble) if trouble else None
+
     def status(self, doc: str, page: int, mode: str) -> dict:
         """What is happening with a page that has no lecture yet — including when the worker is busy elsewhere."""
         with self.change:

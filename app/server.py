@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -22,10 +23,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
-from . import engines, render, srs, voice
+from . import engines, render, srs, tutor, voice
 from .clips import crop, select, starkstudy
 from .lecture import unsupported_numbers
-from .lines import Box
+from .lines import Box, find_lines
 from .prepare import Focus, Preparer
 from .store import Store
 
@@ -94,11 +95,121 @@ class Graded(BaseModel):
     grade: srs.Grade
 
 
+class TutorQuestion(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    step: int | None = Field(None, ge=0)
+
+
+class QuizRequest(BaseModel):
+    mode: Literal["quick", "full"] | None = None
+    refresh: bool = False
+
+
+class QuizAttempt(BaseModel):
+    score: int = Field(ge=0)
+    total: int = Field(ge=1)
+
+
+class BulkCards(BaseModel):
+    mode: Literal["quick", "full"] | None = None
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def create_app(data: Path) -> FastAPI:
+def _step_seconds(doc_path: Path, text: str) -> tuple[float, bool]:
+    """Duration of a step in seconds, and whether it came from a real 128k MP3."""
+    if doc_path.exists():
+        size = doc_path.stat().st_size
+        if size > 1000:  # anything smaller is not a real recording
+            # app/voice.py encodes speech with ffmpeg -b:a 128k (16,000 bytes/sec).
+            return round(size / 16_000, 1), True
+    words = len(text.split())
+    # Kokoro at natural 1.0x speed is roughly ~147 wpm (~2.45 words/sec).
+    return round(max(1.0, words / 2.45), 1), False
+
+
+def _lecture_progress(store: Store, doc: dict, mode: str, *, include_pages: bool = False) -> dict:
+    """Total lecture length, present position, and remaining time."""
+    first, last = doc["first"], doc["last"]
+    total_pages = max(0, last - first + 1)
+    voice_id = doc.get("voice") or "heart"
+    cur_page = min(last, max(first, doc["page"]))
+    cur_step = max(0, doc["step"])
+
+    prepared = {n: p for n, p in store.lectures(doc["id"], mode)}
+    prepared_seconds = 0.0
+    elapsed_seconds = 0.0
+    exact_all = True
+    content_prepared = 0
+    skipped_pages = 0
+    unprepared_before = 0  # pages before the current one with no lecture yet
+    pages_out = []
+
+    for n in range(first, last + 1):
+        p = prepared.get(n)
+        if not p:
+            if n < cur_page:
+                unprepared_before += 1
+            if include_pages:
+                pages_out.append({"page": n, "status": "unprepared", "steps": 0, "seconds": 0.0, "exact": False})
+            continue
+        if p.skip:
+            skipped_pages += 1
+            if include_pages:
+                pages_out.append({"page": n, "title": p.title, "status": "skipped", "steps": 0, "seconds": 0.0, "exact": True})
+            continue
+        content_prepared += 1
+        page_sec = 0.0
+        page_exact = True
+        for idx, s in enumerate(p.steps):
+            key = voice.key(s.narration, voice_id)
+            sec, is_exact = _step_seconds(store.audio(doc["id"], key), s.narration)
+            page_sec += sec
+            if not is_exact:
+                page_exact = False
+                exact_all = False
+            if n < cur_page or (n == cur_page and idx < cur_step):
+                elapsed_seconds += sec
+        prepared_seconds += page_sec
+        if include_pages:
+            pages_out.append({
+                "page": n, "title": p.title, "status": "ready",
+                "steps": len(p.steps), "seconds": round(page_sec, 1), "exact": page_exact,
+            })
+
+    unprepared = max(0, total_pages - content_prepared - skipped_pages)
+    avg_page = (prepared_seconds / content_prepared) if content_prepared > 0 else 0.0
+    est_total = prepared_seconds + (unprepared * avg_page)
+    elapsed_seconds += unprepared_before * avg_page  # pages skipped past still count as passed
+    is_complete = unprepared == 0
+    remaining = max(0.0, est_total - elapsed_seconds)
+    pct = round(100 * elapsed_seconds / est_total) if est_total > 0 else 0
+    out = {
+        "mode": mode,
+        "first": first,
+        "last": last,
+        "total_pages": total_pages,
+        "prepared_pages": content_prepared,
+        "skipped_pages": skipped_pages,
+        "unprepared_pages": unprepared,
+        "current_page": cur_page,
+        "current_step": cur_step,
+        "prepared_seconds": round(prepared_seconds, 1),
+        "estimated_total_seconds": round(est_total, 1),
+        "elapsed_seconds": round(elapsed_seconds, 1),
+        "remaining_seconds": round(remaining, 1),
+        "pct": min(100, pct),
+        "exact": exact_all and is_complete and content_prepared > 0,
+        "complete": is_complete,
+    }
+    if include_pages:
+        out["pages"] = pages_out
+    return out
+
+
+def create_app(data: Path, port: int = 8460) -> FastAPI:
     store = Store(data)
     preparer = Preparer(store)
 
@@ -110,6 +221,8 @@ def create_app(data: Path) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.preparer = store, preparer
+    app.state.port, app.state.data = port, data
+    app.state.seen_pages = set()
 
     @app.middleware("http")
     async def only_this_computer(request: Request, call_next):
@@ -141,7 +254,9 @@ def create_app(data: Path) -> FastAPI:
                              "pct": round(100 * prepared.get(pace, 0) / total) if total else 0}
                       for pace in ("quick", "full")}
         return {**doc, "started": bool(doc["started"]), "finished": store.finished(doc["id"]),
+                "trouble": preparer.trouble_for(doc["id"]),
                 "prepared": prepared, "completion": completion,
+                "progress": _lecture_progress(store, doc, doc["mode"]),
                 "build": {**build, "done": prepared.get(build["mode"], 0), "total": total,
                           "working": preparer.working_on(doc["id"])} if build else None,
                 "cards": len(store.cards(doc["id"])), "due": store.due(now_ms()).get(doc["id"], 0)}
@@ -157,6 +272,36 @@ def create_app(data: Path) -> FastAPI:
         if not found:
             raise HTTPException(404, "This card is no longer here.")
         return found
+
+    @app.get("/api/health")
+    def health():
+        """A cheap answer, for the page to poll after asking for a restart."""
+        return {"ok": True}
+
+    @app.get("/api/stats")
+    def stats():
+        """Daily voyage log, streak, and study totals."""
+        return store.stats(now_ms())
+
+    @app.post("/api/restart")
+    def restart():
+        """Replace this process with a fresh one, so new code is picked up.
+
+        Engine subprocesses are stopped first; pages already stored stay stored,
+        and a build in progress resumes from its first missing page.
+        """
+        def do_restart():
+            engines.stop_all()
+            logging.getLogger("rapidstudy").info("restarting to pick up new code")
+            sys.stdout.flush()
+            sys.stderr.flush()
+            data = str(app.state.data.resolve())  # before the chdir, so a relative --data still means the same place
+            os.chdir(ROOT)  # so that "-m app.server" finds the app package, wherever this was started from
+            os.execv(sys.executable, [sys.executable, "-m", "app.server",
+                                      "--port", str(app.state.port), "--data", data])
+
+        threading.Timer(0.4, do_restart).start()  # answer first, then go
+        return {"status": "restarting"}
 
     @app.get("/api/engines")
     def list_engines():
@@ -268,15 +413,30 @@ def create_app(data: Path) -> FastAPI:
         steps = []
         for step in lecture.steps:
             key = voice.key(step.narration, found.get("voice") or "heart")
+            audio_path = store.audio(doc, key)
+            duration, exact_dur = _step_seconds(audio_path, step.narration)
             steps.append({
                 **step.model_dump(exclude={"line_ids"}),
                 "text": " ".join(l.text for l in lines if l.id in set(step.line_ids)),
                 "boxes": [boxes[i] for i in step.line_ids if i in boxes],
                 "doubtful": unsupported_numbers(step, lines),
-                "audio": f"/api/docs/{doc}/audio/{key}.mp3" if store.audio(doc, key).exists() else None,
+                "audio": f"/api/docs/{doc}/audio/{key}.mp3" if audio_path.exists() else None,
+                "duration": duration,
+                "exact_duration": exact_dur,
             })
+        seen_key = (store._today(), doc, at.page)
+        if seen_key not in app.state.seen_pages:
+            app.state.seen_pages.add(seen_key)
+            store.log_activity(pages=1)
         return {"status": "ready", "title": lecture.title, "engine": engine, "steps": steps,
+                "progress": _lecture_progress(store, store.document(doc), at.mode),
                 "voice_trouble": preparer.voice_trouble}
+
+    @app.get("/api/docs/{doc}/progress")
+    def doc_progress(doc: str, mode: Literal["quick", "full"] | None = None):
+        """Total lecture length, current position, remaining time, and per-page breakdown."""
+        found = need(doc)
+        return _lecture_progress(store, found, mode or found["mode"], include_pages=True)
 
     @app.post("/api/docs/{doc}/retry", status_code=204)
     def retry(doc: str):
@@ -298,7 +458,7 @@ def create_app(data: Path) -> FastAPI:
         preparer.wake()
 
     @app.get("/api/docs/{doc}/transcript")
-    def transcript(doc: str, mode: Literal["quick", "full"] | None = None):
+    def transcript(doc: str, mode: Literal["quick", "full"] | None = None, include: Literal["notes", "all"] = "notes"):
         """The lectures made so far as one readable notes file, in page order."""
         found = need(doc)
         pace = mode or found["mode"]
@@ -320,9 +480,150 @@ def create_app(data: Path) -> FastAPI:
                 if step.background:
                     lines += [f"> Not in the PDF: {step.background}", ""]
                 lines += [f"**Card:** {step.card.q}", f"_{step.card.a}_", ""]
+        if include == "all":
+            doc_highlights = store.highlights(doc)
+            if doc_highlights:
+                lines += ["## Saved Highlights", ""]
+                for h_item in doc_highlights:
+                    lines.append(f"- **p.{h_item['page']}:** {h_item['text'] or '(image clip)'}")
+                lines.append("")
+            doc_cards = store.cards(doc)
+            if doc_cards:
+                lines += ["## Saved Flashcards", ""]
+                for c_item in doc_cards:
+                    tag = f" [{tags[c_item['tag']]}]" if c_item["tag"] in tags else ""
+                    lines += [f"- **p.{c_item['page']}{tag} — {c_item['q']}**", f"  {c_item['a'] or '(picture card)'}"]
+                lines.append("")
+            doc_qa = store.tutor_messages(doc)
+            if doc_qa:
+                lines += ["## Tutor Q&A Log", ""]
+                for msg in doc_qa:
+                    who = "Student" if msg["role"] == "user" else "Tutor"
+                    lines += [f"- **p.{msg['page']} ({who}):** {msg['content']}"]
+                lines.append("")
         text = "\n".join(lines)
+        suffix = "study-guide" if include == "all" else f"{pace}-notes"
         return Response(text, media_type="text/markdown; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="{doc}-{pace}-notes.md"'})
+                        headers={"Content-Disposition": f'attachment; filename="{doc}-{suffix}.md"'})
+
+    # ------------------------------------------------- tutor Q&A and quizzes
+    def _ensure_page_lines(doc: str, page: int):
+        image = render.render_page(store.pdf(doc), page, store.image(doc, page))
+        lines = store.lines(doc, page)
+        if lines is None:
+            lines = find_lines(store.pdf(doc), page, image)
+            store.save_lines(doc, page, lines)
+        return image, lines
+
+    @app.get("/api/docs/{doc}/pages/{page}/tutor")
+    def get_tutor(doc: str, page: int):
+        need_page(doc, page)
+        return {"messages": store.tutor_messages(doc, page)}
+
+    @app.post("/api/docs/{doc}/pages/{page}/tutor")
+    def post_tutor(doc: str, page: int, body: TutorQuestion):
+        found = need_page(doc, page)
+        image, lines = _ensure_page_lines(doc, page)
+        history = store.tutor_messages(doc, page)
+        step_context = ""
+        if body.step is not None:
+            ready = store.lecture(doc, page, found["mode"])
+            if ready and 0 <= body.step < len(ready[0].steps):
+                s = ready[0].steps[body.step]
+                step_context = f"Heading: {s.heading}\nExplanation: {s.narration}"
+        try:
+            reply = tutor.ask_tutor(
+                found["engine"],
+                image,
+                lines,
+                body.question,
+                history=history,
+                step_context=step_context,
+                model=found.get("model") or "",
+                effort=found.get("effort") or "medium",
+            )
+        except engines.EngineError as exc:
+            status = 429 if exc.kind == "limit" else 503 if exc.kind in ("offline", "missing") else 422
+            raise HTTPException(status, str(exc)) from exc
+        user_msg = store.add_tutor_message(doc, page, "user", body.question)
+        tutor_msg = store.add_tutor_message(doc, page, "assistant", reply)
+        store.log_activity(questions=1)
+        return {"user": user_msg, "answer": tutor_msg, "messages": store.tutor_messages(doc, page)}
+
+    @app.delete("/api/docs/{doc}/pages/{page}/tutor", status_code=204)
+    def clear_tutor(doc: str, page: int):
+        need_page(doc, page)
+        store.clear_tutor_messages(doc, page)
+
+    @app.get("/api/docs/{doc}/pages/{page}/quiz")
+    def get_quiz(doc: str, page: int, mode: Literal["quick", "full"] | None = None):
+        found = need_page(doc, page)
+        pace = mode or found["mode"]
+        saved_quiz = store.quiz(doc, page, pace)
+        if not saved_quiz:
+            return {"status": "empty"}
+        q_obj, engine = saved_quiz
+        return {"status": "ready", "engine": engine, "mode": pace, **q_obj.model_dump()}
+
+    @app.post("/api/docs/{doc}/pages/{page}/quiz")
+    def post_quiz(doc: str, page: int, body: QuizRequest | None = None):
+        found = need_page(doc, page)
+        pace = (body.mode if body else None) or found["mode"]
+        refresh = bool(body and body.refresh)
+        if not refresh:
+            saved_quiz = store.quiz(doc, page, pace)
+            if saved_quiz:
+                q_obj, engine = saved_quiz
+                return {"status": "ready", "engine": engine, "mode": pace, **q_obj.model_dump()}
+        image, lines = _ensure_page_lines(doc, page)
+        try:
+            q_obj = tutor.generate_quiz(
+                found["engine"],
+                image,
+                lines,
+                mode=pace,
+                model=found.get("model") or "",
+                effort=found.get("effort") or "medium",
+            )
+        except engines.EngineError as exc:
+            status = 429 if exc.kind == "limit" else 503 if exc.kind in ("offline", "missing") else 422
+            raise HTTPException(status, str(exc)) from exc
+        except tutor.QuizError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        store.save_quiz(doc, page, pace, found["engine"], q_obj)
+        return {"status": "ready", "engine": found["engine"], "mode": pace, **q_obj.model_dump()}
+
+    @app.post("/api/docs/{doc}/pages/{page}/quiz/attempt")
+    def post_quiz_attempt(doc: str, page: int, body: QuizAttempt):
+        need_page(doc, page)
+        if body.score > body.total:
+            raise HTTPException(422, "Score cannot exceed total questions.")
+        attempt = store.save_quiz_attempt(doc, page, body.score, body.total)
+        store.log_activity(quizzes=1)
+        return {"attempt": attempt, "stats": store.stats(now_ms())}
+
+    @app.post("/api/docs/{doc}/pages/{page}/cards/from-lecture")
+    def cards_from_lecture(doc: str, page: int, body: BulkCards | None = None):
+        found = need_page(doc, page)
+        pace = (body.mode if body else None) or found["mode"]
+        ready = store.lecture(doc, page, pace)
+        if not ready or ready[0].skip or not ready[0].steps:
+            raise HTTPException(422, "Prepare this page's lecture first to save all its cards.")
+        lines = store.lines(doc, page) or []
+        boxes_map = {l.id: l.box for l in lines}
+        existing_qs = {c["q"].strip().lower() for c in store.cards(doc, page)}
+        added, skipped = [], 0
+        for step in ready[0].steps:
+            q_text = step.card.q.strip()
+            if not q_text or q_text.lower() in existing_qs:
+                skipped += 1
+                continue
+            step_boxes = [boxes_map[i] for i in step.line_ids if i in boxes_map] or [(0.05, 0.05, 0.95, 0.15)]
+            cid = secrets.token_hex(8)
+            card = store.add_card(cid, doc, page, step_boxes, q_text, step.card.a.strip(), step.exam_tag, False)
+            existing_qs.add(q_text.lower())
+            added.append(card)
+        return {"added": len(added), "skipped": skipped, "cards": added}
 
     # ------------------------------------------------- highlights and cards
     @app.get("/api/docs/{doc}/pages/{page}/marks")
@@ -387,6 +688,7 @@ def create_app(data: Path) -> FastAPI:
     def grade(card: str, how: Graded):
         found = need_card(card)
         store.schedule(card, srs.grade(found["srs"], how.grade, now_ms()))
+        store.log_activity(cards=1)
         return store.card(card)
 
     @app.get("/api/export/starkstudy")
@@ -426,7 +728,7 @@ def main() -> None:
     print(f"\n  StarkRapidStudy is running at {url}\n  Press Ctrl+C to stop.\n", flush=True)
     if args.open:
         threading.Timer(1, webbrowser.open, [url]).start()
-    uvicorn.run(create_app(args.data), host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(create_app(args.data, port=port), host="127.0.0.1", port=port, log_level="warning")
 
 
 if __name__ == "__main__":

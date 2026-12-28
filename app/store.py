@@ -1,6 +1,7 @@
 """What the app remembers: documents, finished lectures and where you stopped."""
 from __future__ import annotations
 
+import datetime
 import json
 import secrets
 import shutil
@@ -14,6 +15,7 @@ from pydantic import TypeAdapter
 from .lecture import Page
 from .lines import Box, Line
 from .srs import Srs
+from .tutor import Quiz
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -46,8 +48,26 @@ CREATE TABLE IF NOT EXISTS cards (
 CREATE TABLE IF NOT EXISTS builds (
     doc TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE, mode TEXT NOT NULL, started REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tutor_messages (
+    id TEXT PRIMARY KEY, doc TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, page INTEGER NOT NULL,
+    role TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quizzes (
+    doc TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, page INTEGER NOT NULL, mode TEXT NOT NULL,
+    engine TEXT NOT NULL, json TEXT NOT NULL, created REAL NOT NULL,
+    PRIMARY KEY (doc, page, mode)
+);
+CREATE TABLE IF NOT EXISTS quiz_attempts (
+    id TEXT PRIMARY KEY, doc TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, page INTEGER NOT NULL,
+    score INTEGER NOT NULL, total INTEGER NOT NULL, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_log (
+    day TEXT PRIMARY KEY, pages INTEGER NOT NULL DEFAULT 0, cards INTEGER NOT NULL DEFAULT 0,
+    quizzes INTEGER NOT NULL DEFAULT 0, questions INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS highlights_by_page ON highlights (doc, page);
 CREATE INDEX IF NOT EXISTS cards_by_page ON cards (doc, page);
+CREATE INDEX IF NOT EXISTS tutor_by_page ON tutor_messages (doc, page, created);
 """
 _LINES = TypeAdapter(list[Line])
 EDITABLE = {"name", "first", "last", "engine", "model", "voice", "effort", "mode", "page", "step", "started", "opened"}
@@ -243,3 +263,121 @@ class Store:
             doc, mode,
         )
         return [(r["page"], Page.model_validate_json(r["json"])) for r in rows]
+
+    # ------------------------------------------------------- tutor Q&A
+    def tutor_messages(self, doc: str, page: int | None = None) -> list[dict]:
+        rows = self._read(
+            "SELECT * FROM tutor_messages WHERE doc = ? AND (? IS NULL OR page = ?) ORDER BY created, rowid",
+            doc, page, page,
+        )
+        return [dict(r) for r in rows]
+
+    def add_tutor_message(self, doc: str, page: int, role: str, content: str) -> dict:
+        mid = secrets.token_hex(8)
+        now = time.time()
+        self._write(
+            "INSERT INTO tutor_messages VALUES (?, ?, ?, ?, ?, ?)",
+            mid, doc, page, role, content, now,
+        )
+        return {"id": mid, "doc": doc, "page": page, "role": role, "content": content, "created": now}
+
+    def clear_tutor_messages(self, doc: str, page: int) -> None:
+        self._write("DELETE FROM tutor_messages WHERE doc = ? AND page = ?", doc, page)
+
+    # ------------------------------------------------------- quizzes
+    def quiz(self, doc: str, page: int, mode: str) -> tuple[Quiz, str] | None:
+        rows = self._read(
+            "SELECT json, engine FROM quizzes WHERE doc = ? AND page = ? AND mode = ?", doc, page, mode
+        )
+        return (Quiz.model_validate_json(rows[0]["json"]), rows[0]["engine"]) if rows else None
+
+    def save_quiz(self, doc: str, page: int, mode: str, engine: str, quiz: Quiz) -> None:
+        self._write(
+            "INSERT OR REPLACE INTO quizzes VALUES (?, ?, ?, ?, ?, ?)",
+            doc, page, mode, engine, json.dumps(quiz.model_dump(), ensure_ascii=False), time.time(),
+        )
+
+    def save_quiz_attempt(self, doc: str, page: int, score: int, total: int) -> dict:
+        aid = secrets.token_hex(8)
+        now = time.time()
+        self._write("INSERT INTO quiz_attempts VALUES (?, ?, ?, ?, ?, ?)", aid, doc, page, score, total, now)
+        return {"id": aid, "doc": doc, "page": page, "score": score, "total": total, "created": now}
+
+    # ------------------------------------------------------- study log & stats
+    @staticmethod
+    def _today() -> str:
+        return datetime.date.today().isoformat()
+
+    def log_activity(self, *, pages: int = 0, cards: int = 0, quizzes: int = 0, questions: int = 0) -> None:
+        day = self._today()
+        with closing(self._open()) as db, db:
+            db.execute(
+                "INSERT INTO study_log (day, pages, cards, quizzes, questions) VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(day) DO UPDATE SET"
+                " pages = pages + excluded.pages,"
+                " cards = cards + excluded.cards,"
+                " quizzes = quizzes + excluded.quizzes,"
+                " questions = questions + excluded.questions",
+                (day, pages, cards, quizzes, questions),
+            )
+
+    def stats(self, now_ms: int) -> dict:
+        today_date = datetime.date.today()
+        today_key = today_date.isoformat()
+        rows = {r["day"]: dict(r) for r in self._read("SELECT * FROM study_log ORDER BY day DESC LIMIT 60")}
+        today = rows.get(today_key, {"day": today_key, "pages": 0, "cards": 0, "quizzes": 0, "questions": 0})
+
+        streak = 0
+        cursor = today_date
+        # Allow today to be empty yet still keep yesterday's streak alive.
+        if cursor.isoformat() not in rows or not any(
+            today[k] for k in ("pages", "cards", "quizzes", "questions")
+        ):
+            cursor -= datetime.timedelta(days=1)
+        while cursor.isoformat() in rows:
+            entry = rows[cursor.isoformat()]
+            if not any(entry[k] for k in ("pages", "cards", "quizzes", "questions")):
+                break
+            streak += 1
+            cursor -= datetime.timedelta(days=1)
+
+        week = []
+        for offset in range(6, -1, -1):
+            d = (today_date - datetime.timedelta(days=offset)).isoformat()
+            entry = rows.get(d, {"pages": 0, "cards": 0, "quizzes": 0, "questions": 0})
+            total = entry["pages"] + entry["cards"] + entry["quizzes"] + entry["questions"]
+            week.append({"day": d, "total": total, **{k: entry[k] for k in ("pages", "cards", "quizzes", "questions")}})
+
+        with closing(self._open()) as db:
+            docs_n = db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            cards_n = db.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+            due_n = db.execute("SELECT COUNT(*) FROM cards WHERE due <= ?", (now_ms,)).fetchone()[0]
+            highlights_n = db.execute("SELECT COUNT(*) FROM highlights").fetchone()[0]
+            pages_prepared = db.execute("SELECT COUNT(DISTINCT doc || ':' || page) FROM lectures").fetchone()[0]
+            questions_asked = db.execute("SELECT COUNT(*) FROM tutor_messages WHERE role = 'user'").fetchone()[0]
+            q_row = db.execute("SELECT COUNT(*), COALESCE(SUM(score), 0), COALESCE(SUM(total), 0) FROM quiz_attempts").fetchone()
+            quizzes_taken, q_score, q_total = q_row[0], q_row[1], q_row[2]
+            mastered_n = 0
+            for (raw_srs,) in db.execute("SELECT srs FROM cards WHERE srs IS NOT NULL"):
+                try:
+                    if json.loads(raw_srs).get("ivl", 0) >= 14:
+                        mastered_n += 1
+                except ValueError:
+                    pass
+
+        return {
+            "streak": streak,
+            "today": {k: today[k] for k in ("pages", "cards", "quizzes", "questions")},
+            "week": week,
+            "totals": {
+                "docs": docs_n,
+                "cards": cards_n,
+                "due": due_n,
+                "mastered": mastered_n,
+                "highlights": highlights_n,
+                "pages_prepared": pages_prepared,
+                "quizzes_taken": quizzes_taken,
+                "avg_quiz_pct": round(100 * q_score / q_total) if q_total else None,
+                "questions_asked": questions_asked,
+            },
+        }
