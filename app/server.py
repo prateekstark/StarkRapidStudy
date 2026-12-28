@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
-from . import engines, render, srs, tutor, voice
+from . import engines, render, srs, study, tutor, voice
 from .clips import crop, select, starkstudy
 from .lecture import unsupported_numbers
 from .lines import Box, find_lines
@@ -112,6 +112,15 @@ class QuizAttempt(BaseModel):
 
 class BulkCards(BaseModel):
     mode: Literal["quick", "full"] | None = None
+    steps: list[Annotated[int, Field(ge=0)]] | None = None  # only these steps; all of them when left out
+
+
+class Recalled(BaseModel):
+    total: int = Field(ge=1, le=2000)
+
+
+class Preferences(BaseModel):
+    new_per_day: int = Field(ge=0, le=500)
 
 
 def now_ms() -> int:
@@ -222,7 +231,6 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.preparer = store, preparer
     app.state.port, app.state.data = port, data
-    app.state.seen_pages = set()
 
     @app.middleware("http")
     async def only_this_computer(request: Request, call_next):
@@ -246,6 +254,7 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
         return found
 
     def public(doc: dict) -> dict:
+        here = store.lecture(doc["id"], doc["page"], doc["mode"])
         prepared = store.prepared_counts(doc["id"])
         build = store.build(doc["id"])
         total = doc["last"] - doc["first"] + 1
@@ -253,13 +262,14 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
         completion = {pace: {"done": prepared.get(pace, 0), "total": total,
                              "pct": round(100 * prepared.get(pace, 0) / total) if total else 0}
                       for pace in ("quick", "full")}
-        return {**doc, "started": bool(doc["started"]), "finished": store.finished(doc["id"]),
+        return {**doc, "started": bool(doc["started"]), "studied": len(store.studied(doc["id"])),
+                "page_title": here[0].title if here else "", "finished": store.finished(doc["id"]),
                 "trouble": preparer.trouble_for(doc["id"]),
                 "prepared": prepared, "completion": completion,
                 "progress": _lecture_progress(store, doc, doc["mode"]),
                 "build": {**build, "done": prepared.get(build["mode"], 0), "total": total,
                           "working": preparer.working_on(doc["id"])} if build else None,
-                "cards": len(store.cards(doc["id"])), "due": store.due(now_ms()).get(doc["id"], 0)}
+                "cards": len(store.cards(doc["id"])), "due": len(store.queue(doc["id"], now_ms()))}
 
     def need_page(doc: str, page: int) -> dict:
         found = need(doc)
@@ -424,10 +434,6 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
                 "duration": duration,
                 "exact_duration": exact_dur,
             })
-        seen_key = (store._today(), doc, at.page)
-        if seen_key not in app.state.seen_pages:
-            app.state.seen_pages.add(seen_key)
-            store.log_activity(pages=1)
         return {"status": "ready", "title": lecture.title, "engine": engine, "steps": steps,
                 "progress": _lecture_progress(store, store.document(doc), at.mode),
                 "voice_trouble": preparer.voice_trouble}
@@ -436,7 +442,49 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
     def doc_progress(doc: str, mode: Literal["quick", "full"] | None = None):
         """Total lecture length, current position, remaining time, and per-page breakdown."""
         found = need(doc)
-        return _lecture_progress(store, found, mode or found["mode"], include_pages=True)
+        progress = _lecture_progress(store, found, mode or found["mode"], include_pages=True)
+        studied = store.studied(doc)
+        for page in progress["pages"]:
+            page["studied"] = page["page"] in studied
+        return progress
+
+    # ------------------------------------------------- quick ways through a PDF
+    @app.post("/api/docs/{doc}/pages/{page}/studied", status_code=204)
+    def studied(doc: str, page: int):
+        need_page(doc, page)
+        store.mark_studied(doc, page)
+
+    @app.get("/api/docs/{doc}/sheet")
+    def cheat_sheet(doc: str):
+        """Every fact worth remembering, page by page."""
+        found = need(doc)
+        return {"name": found["name"], "first": found["first"], "last": found["last"], "pages": study.sheet(store, found)}
+
+    @app.get("/api/docs/{doc}/recall")
+    def recall(doc: str, first: int | None = None, last: int | None = None):
+        """Questions that came with the lectures, to answer from memory."""
+        found = need(doc)
+        return {"name": found["name"], "first": found["first"], "last": found["last"], "page": found["page"],
+                "studied": sorted(store.studied(doc)),
+                "items": study.recall(store, found, first or found["first"], last or found["last"])}
+
+    @app.post("/api/docs/{doc}/recall", status_code=204)
+    def recalled(doc: str, round_: Recalled):
+        need(doc)
+        store.log_activity(cards=round_.total)
+
+    @app.get("/api/search")
+    def search(q: Annotated[str, Query(max_length=200)]):
+        return study.search(store, q)
+
+    @app.get("/api/preferences")
+    def preferences():
+        return {"new_per_day": store.new_per_day()}
+
+    @app.patch("/api/preferences")
+    def set_preferences(wanted: Preferences):
+        store.set_new_per_day(wanted.new_per_day)
+        return preferences()
 
     @app.post("/api/docs/{doc}/retry", status_code=204)
     def retry(doc: str):
@@ -613,7 +661,9 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
         boxes_map = {l.id: l.box for l in lines}
         existing_qs = {c["q"].strip().lower() for c in store.cards(doc, page)}
         added, skipped = [], 0
-        for step in ready[0].steps:
+        for number, step in enumerate(ready[0].steps):
+            if body and body.steps is not None and number not in body.steps:
+                continue
             q_text = step.card.q.strip()
             if not q_text or q_text.lower() in existing_qs:
                 skipped += 1
@@ -680,8 +730,8 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
             need(doc)
         now = now_ms()
         due = [{**c, "waits": [srs.grade(c["srs"], g, now)["due"] - now for g in (0, 1, 2, 3)]}
-               for c in store.cards(doc, due=now)]
-        return {"due": due, "cards": store.cards(doc), "highlights": store.highlights(doc),
+               for c in store.queue(doc, now)]
+        return {"due": due, "new_per_day": store.new_per_day(), "cards": store.cards(doc), "highlights": store.highlights(doc),
                 "docs": {d["id"]: {"name": d["name"], "first": d["first"], "last": d["last"]} for d in store.documents()}}
 
     @app.post("/api/cards/{card}/grade")

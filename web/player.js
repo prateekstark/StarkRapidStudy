@@ -1,14 +1,10 @@
 import { ask, changeCard, writeCard } from "./cards.js";
-import { api, boxRect, clock, h, icon, samePlace, spoken, spotlight, svg } from "./kit.js";
+import { api, boxRect, choices, clock, h, icon, many, menu, removeButton, samePlace, saved, spoken, spotlight, svg } from "./kit.js";
+import { openSearch, themeChoice } from "./shell.js";
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const PAUSE = 450; // ms between two steps
 const TAGS = { prelims: "Prelims", mains: "Mains", both: "Prelims and Mains" };
-const saved = {
-  get: (name, other) => localStorage.getItem(`rapidstudy.${name}`) ?? other,
-  set: (name, value) => localStorage.setItem(`rapidstudy.${name}`, value),
-};
-
 export async function player(root, id, stillHere, to = {}) {
   const [doc, engines, voices] = await Promise.all([api(`/docs/${id}`), api("/engines"), api("/voices")]);
   if (!stillHere()) return null;
@@ -16,18 +12,22 @@ export async function player(root, id, stillHere, to = {}) {
   let page = doc.page;
   let step = doc.step;
   let aim = null; // the place of a card that the student came from
+  let view = to.view === "read" ? "read" : "listen";
   if (to.page >= doc.first && to.page <= doc.last) {
-    const marks = await api(`/docs/${id}/pages/${to.page}/marks`);
-    if (!stillHere()) return null;
-    aim = marks.cards.find((c) => c.id === to.card)?.boxes ?? null;
     if (to.page !== page) step = 0;
+    if (/^s\d+$/.test(to.spot ?? "")) step = Number(to.spot.slice(1));
+    else if (to.spot) {
+      const marks = await api(`/docs/${id}/pages/${to.page}/marks`);
+      if (!stillHere()) return null;
+      aim = marks.cards.find((c) => c.id === to.spot)?.boxes ?? null;
+    }
     page = to.page;
-    history.replaceState(null, "", `#/play/${id}`); // a reload goes to where the student is then
+    history.replaceState(null, "", `#/${view === "read" ? "read" : "play"}/${id}`); // a reload goes to where the student is then
   }
   let mode = doc.mode;
   let engine = doc.engine;
   let data = { status: "waiting" };
-  let playing = true; // what the student asked for, even while a page is being prepared
+  let playing = view === "listen"; // what the student asked for, even while a page is being prepared
   let ended = false;
   let speed = SPEEDS.includes(Number(saved.get("speed", 1))) ? Number(saved.get("speed", 1)) : 1;
   let muted = saved.get("muted", "no") === "yes";
@@ -42,7 +42,7 @@ export async function player(root, id, stillHere, to = {}) {
   let visit = 0; // goes up with every page change, so late answers are ignored
   let pollTimer = 0;
   let stepTimer = 0;
-  let clock = 0; // stands in for the voice when there is none
+  let ticker = 0; // stands in for the voice when there is none
   let clockAt = 0;
   let pan = { x: 0, y: 0 }; // how far the student moved a zoomed page
   let loaded = ""; // the recording in the audio element
@@ -72,28 +72,24 @@ export async function player(root, id, stillHere, to = {}) {
   let quizAnswers = {}; // index -> chosen option index
   let quizSubmitted = false;
 
-  const lecturePane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Lecture" });
-  const tutorPane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Ask Tutor", hidden: true });
-  const quizPane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Quiz", hidden: true });
+  const lecturePane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Explanation", onscroll: () => followScroll() });
+  const tutorPane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Ask", hidden: true });
+  const quizPane = h("div", { class: "board-body", role: "tabpanel", "aria-label": "Test", hidden: true });
   const tabButtons = [
-    ["lecture", "Lecture"],
-    ["tutor", "Ask Tutor"],
-    ["quiz", "Quiz"],
+    ["lecture", "Explanation"],
+    ["tutor", "Ask"],
+    ["quiz", "Test"],
   ].map(([idKey, label]) =>
     h("button", { type: "button", role: "tab", "aria-selected": String(idKey === activeTab), onclick: () => setTab(idKey) }, label));
-  const boardTabs = h("div", { class: "board-tabs", role: "tablist", "aria-label": "Tutor panel" }, tabButtons);
+  const boardTabs = h("div", { class: "board-tabs", role: "tablist", "aria-label": "Beside the page" }, tabButtons);
   const board = h("aside", { class: "board", "aria-label": "Lecture" }, boardTabs, lecturePane, tutorPane, quizPane);
   const steps = h("div", { class: "steps", role: "group", "aria-label": "Steps on this page" });
 
   // Lecture length and where the student is in it.
   let lectureProgress = doc.progress && doc.progress.mode === mode ? doc.progress : null;
-  const meterFill = h("span");
-  const meterTime = h("strong", { class: "meter-time" });
-  const meterWhere = h("span", { class: "meter-where" });
-  const meterLeft = h("span", { class: "meter-left" });
-  const meter = h("button", { class: "meter", type: "button", hidden: true, "aria-label": "Lecture length and position. Open the lecture map",
-    onclick: () => showMap() },
-    meterTime, meterWhere, h("i", { class: "meter-bar" }, meterFill), meterLeft);
+  const meterTime = h("strong");
+  const meterLeft = h("span");
+  const meter = h("button", { class: "meter", type: "button", title: "All pages of this lecture (P)", onclick: () => showMap() }, meterTime, meterLeft);
 
   function setTab(nextTab) {
     activeTab = nextTab;
@@ -112,7 +108,10 @@ export async function player(root, id, stillHere, to = {}) {
       if (wanted !== page) open(wanted);
       pageInput.blur();
     } });
-  const modes = ["quick", "full"].map((value) => h("button", { type: "button", onclick: () => setMode(value) }, value === "quick" ? "Quick" : "Full"));
+  const pace = choices("Pace", [["quick", "Quick"], ["full", "Full"]], mode, (value) => setMode(value));
+  const views = choices("Listen or read", [["listen", "Listen"], ["read", "Read"]], view, (value) => setView(value));
+  const pageTitle = h("strong", {}, doc.name);
+  const docTitle = h("span", { title: doc.name }, doc.name);
   const teacher = h("select", { "aria-label": "Teacher", title: "Who explains the pages that are not ready yet",
     onchange: () => { useEngine(teacher.value); teacher.blur(); } },
     engines.filter((e) => e.installed).map((e) => h("option", { value: e.id }, e.label)));
@@ -125,14 +124,10 @@ export async function player(root, id, stillHere, to = {}) {
   const playButton = button("play", "Play (Space)", toggle);
   playButton.classList.add("play");
   const nextButton = button("next", "Next step (Right arrow)", () => move(1));
-  const repeatButton = button("repeat", "Repeat this step (R)", repeat);
   const zoomButton = button("zoom", "Zoom (Z)", zoom);
   const muteButton = button("sound", "Mute (M)", mute);
   const speeds = h("select", { "aria-label": "Speed", onchange: () => { setSpeed(Number(speeds.value)); speeds.blur(); } },
     SPEEDS.map((s) => h("option", { value: String(s) }, `${s}×`)));
-  const fullButton = button("expand", "Full screen (F)", fullscreen);
-  const boardButton = button("board", "Hide the side panel (T)", toggleTheater);
-  const notesLink = h("a", { class: "button plain", href: `/api/docs/${id}/transcript?mode=${mode}`, download: `${doc.name} notes` }, "Notes");
   const volumeInput = h("input", { type: "range", min: "0", max: "100", step: "1", value: String(Math.round(volume * 100)),
     "aria-label": "Volume", title: "Volume",
     oninput: () => { volume = Number(volumeInput.value) / 100; audio.volume = muted ? 0 : volume; saved.set("volume", String(volume)); } });
@@ -141,32 +136,34 @@ export async function player(root, id, stillHere, to = {}) {
     h("input", { type: "checkbox", checked: get(), onchange: (event) => set(event.target.checked) }), label);
   const loopCheck = check("Repeat this step", () => loopStep, (v) => { loopStep = v; saved.set("loop", v ? "yes" : "no"); });
   const pauseCheck = check("Pause at the end of each page", () => pausePage, (v) => { pausePage = v; saved.set("pausePage", v ? "yes" : "no"); });
-  const capOut = h("span", {}, `${Math.round(capScale * 100)}%`);
-  const dimInput = h("input", { type: "range", min: "30", max: "90", step: "1", value: String(Math.round(dim * 100)), "aria-label": "Spotlight strength",
+  const dimInput = h("input", { type: "range", min: "30", max: "90", step: "1", value: String(Math.round(dim * 100)), "aria-label": "Darkness around the explained part",
     oninput: () => { dim = Number(dimInput.value) / 100; saved.set("dim", String(dim)); applyView(); } });
-  const settings = h("details", { class: "view-settings" },
-    h("summary", { class: "button plain", title: "Playback and view options", "aria-label": "Playback and view options" }, "Options"),
-    h("div", { class: "view-panel" },
-      h("div", { class: "view-row" }, h("span", {}, "Volume"), volumeInput),
-      h("div", { class: "view-row" }, h("span", {}, "Spotlight"), dimInput),
-      h("div", { class: "view-row" }, h("span", {}, "Caption size"), capOut,
-        h("button", { class: "button plain", type: "button", "aria-label": "Smaller captions", onclick: () => setCap(capScale - 0.1) }, "A−"),
-        h("button", { class: "button plain", type: "button", "aria-label": "Larger captions", onclick: () => setCap(capScale + 0.1) }, "A+")),
-      loopCheck, pauseCheck,
-      h("div", { class: "view-row" },
-        h("button", { class: "button plain", type: "button", onclick: () => toggleTheater() }, "Side panel (T)"),
-        h("button", { class: "button plain", type: "button", onclick: () => showHelp() }, "? Keys"))));
+  const act = (label, key, action) => h("button", { type: "button", onclick: action }, label, key && h("span", { class: "hint", style: "float: right" }, key));
+  const panelItem = act("Hide the side panel", "T", () => toggleTheater());
+  const set = (label, ...fields) => h("label", { class: "set" }, label, ...fields);
+  const settings = menu(icon("settings"), "Lecture options", [
+    h("div", { class: "set" }, "Pace", pace), set("Teacher for pages not ready yet", teacher), set("Voice", voiceSelect),
+    h("div", { class: "set" }, "Theme", themeChoice()),
+    set("Darkness around the explained part", dimInput), set("Volume", volumeInput),
+    h("div", { class: "set" }, "Text size", h("div", { class: "row" },
+      h("button", { class: "button", type: "button", "aria-label": "Smaller text", onclick: () => setCap(capScale - 0.1) }, "A−"),
+      h("button", { class: "button", type: "button", "aria-label": "Larger text", onclick: () => setCap(capScale + 0.1) }, "A+"))),
+    loopCheck, pauseCheck, h("hr"),
+    panelItem, act("Full screen", "F", () => fullscreen()), act("Search every PDF", "Ctrl K", () => openSearch()), act("Keys", "?", () => showHelp()),
+    h("hr"), h("a", { href: `#/sheet/${id}` }, "Cheat sheet"), h("a", { href: `#/setup/${id}` }, "Lesson settings"),
+  ]);
+  settings.querySelector(".menu-panel").style.cssText = "max-height: 80dvh; overflow-y: auto; width: 290px";
 
   const shell = h("div", { class: "player" },
     h("header", { class: "bar" },
-      h("a", { class: "button plain", href: "#/" }, "All documents"),
-      h("span", { class: "title", title: doc.name }, doc.name),
+      h("a", { class: "button plain", href: "#/" }, "Library"),
+      h("div", { class: "titles" }, pageTitle, docTitle),
       h("div", { class: "pager" }, button("back", "Previous page (Shift + Left arrow)", () => turn(-1)), pageInput,
         h("span", {}, `of ${doc.last}`), button("next", "Next page (Shift + Right arrow)", () => turn(1))),
-      h("div", { class: "switch", role: "group", "aria-label": "Pace" }, modes), teacher, voiceSelect, notesLink, settings),
+      views, settings),
     stage, board,
-    h("footer", { class: "controls" }, h("div", {}, backButton, playButton, nextButton, repeatButton), steps,
-      h("div", {}, zoomButton, boardButton, fullButton, muteButton, speeds), meter));
+    h("footer", { class: "controls" }, h("div", {}, backButton, h("span", { class: "audio-only" }, playButton), nextButton), steps, meter,
+      h("div", {}, h("span", { class: "audio-only" }, speeds), zoomButton, h("span", { class: "audio-only" }, muteButton))));
   root.replaceChildren(shell);
   applyView();
 
@@ -174,10 +171,10 @@ export async function player(root, id, stillHere, to = {}) {
     shell.style.setProperty("--cap", String(capScale));
     shell.style.setProperty("--dim", String(dim));
     shell.classList.toggle("theater", theater);
-    capOut.textContent = `${Math.round(capScale * 100)}%`;
     loopCheck.querySelector("input").checked = loopStep;
     pauseCheck.querySelector("input").checked = pausePage;
-    boardButton.setAttribute("aria-pressed", String(theater));
+    panelItem.firstChild.data = theater ? "Show the side panel" : "Hide the side panel";
+    shell.classList.toggle("reading", view === "read");
   }
 
   function setCap(value) {
@@ -186,7 +183,23 @@ export async function player(root, id, stillHere, to = {}) {
     applyView();
   }
 
+  function setView(value) {
+    if (value === view) return;
+    view = value;
+    history.replaceState(null, "", `#/${view === "read" ? "read" : "play"}/${id}`);
+    views.choose(view);
+    silence();
+    playing = view === "listen";
+    if (theater && view === "read") theater = false;
+    applyView();
+    draw();
+    start();
+    poll();
+    requestAnimationFrame(fit);
+  }
+
   function toggleTheater() {
+    if (view === "read") return; // the panel is what there is to read
     theater = !theater;
     saved.set("theater", theater ? "yes" : "no");
     applyView();
@@ -200,16 +213,15 @@ export async function player(root, id, stillHere, to = {}) {
 
   function showHelp() {
     const rows = [
-      ["Space", "Play or pause"], ["← →", "Previous or next step"], ["Shift + ← →", "Previous or next page"],
-      ["R", "Repeat step"], ["H", "Highlight step"], ["C", "Clip step as a card"], ["Z", "Zoom and follow"],
-      ["M", "Mute"], ["[ ]", "Slower or faster"], ["0", "Normal speed"], ["L", "Repeat this step"],
-      ["T", "Hide or show the side panel"], ["F", "Full screen"], ["+ −", "Caption size"],
-      ["Esc", "Close a selection"], ["?", "This list"],
+      ["Space", view === "read" ? "Next step" : "Play or pause"], ["← →", "Previous or next step"], ["Shift + ← →", "Previous or next page"],
+      ["V", "Listen or read"], ["P", "All pages"], ["H", "Highlight the step"], ["C", "Keep the step as a card"], ["Z", "Zoom in and follow"],
+      ["R", "Repeat the step"], ["L", "Repeat it again and again"], ["[ ]", "Slower or faster"], ["0", "Normal speed"], ["M", "Mute"],
+      ["T", "Side panel"], ["F", "Full screen"], ["+ −", "Text size"], ["Ctrl K", "Search every PDF"],
     ];
     ask((close) => [
-      h("div", { class: "help" }, h("h2", {}, "Keys in a lecture"),
+      h("div", { class: "help" }, h("h2", {}, "Keys"),
         h("dl", {}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
-        h("p", {}, "Drag over the page to highlight or clip any part of it. Click a highlighted part to jump to its step."),
+        h("p", {}, "Click any part of the page to go to its explanation. Drag over a part to highlight it or keep it as a card."),
         h("div", { class: "row" }, h("button", { class: "button main", type: "button", onclick: () => close(null) }, "Close"))),
     ], "help").catch(() => {});
   }
@@ -265,6 +277,15 @@ export async function player(root, id, stillHere, to = {}) {
 
   // ----------------------------------------------------------------- pages
   const now = () => data.steps?.[step];
+  let finishedPage = false; // the student went through this page
+  let readTimer = 0;
+
+  /** Count the page as studied, once its last step was heard or read. */
+  function studiedPage() {
+    if (finishedPage || data.status !== "ready") return;
+    finishedPage = true;
+    api(`/docs/${id}/pages/${page}/studied`, { method: "POST" }).catch(() => { finishedPage = false; });
+  }
 
   function open(wanted, at = 0, going = 1) {
     silence();
@@ -274,6 +295,8 @@ export async function player(root, id, stillHere, to = {}) {
     way = going;
     ended = false;
     data = { status: "waiting" };
+    finishedPage = false;
+    clearTimeout(readTimer);
     marks = { highlights: [], cards: [] };
     tutorMessages = [];
     tutorLoadedPage = -1;
@@ -284,7 +307,6 @@ export async function player(root, id, stillHere, to = {}) {
     unselect();
     loadMarks();
     if (activeTab === "tutor") loadTutor(page);
-    if (activeTab === "quiz") loadQuiz(page);
     picture.src = `/api/docs/${id}/pages/${page}.png`;
     picture.alt = `Page ${page}`;
     draw();
@@ -329,7 +351,7 @@ export async function player(root, id, stillHere, to = {}) {
         drawNotice();
         if (playing && !sounding() && !stepTimer && !ended) start();
       }
-      const done = data.voice_trouble || data.steps.every((s) => s.audio);
+      const done = view === "read" || data.voice_trouble || data.steps.every((s) => s.audio);
       if (!done) pollTimer = setTimeout(poll, 1500);
     } else {
       drawState();
@@ -339,6 +361,7 @@ export async function player(root, id, stillHere, to = {}) {
 
   function turn(by) {
     const wanted = page + by;
+    if (by > 0 && data.status === "ready" && step === data.steps.length - 1) studiedPage();
     if (wanted < doc.first) return;
     if (wanted > doc.last) finish();
     else open(wanted, 0, by);
@@ -403,24 +426,25 @@ export async function player(root, id, stillHere, to = {}) {
     drawKeep();
   }
 
-  const stepHighlight = () => marks.highlights.find((m) => samePlace(m.boxes, now()?.boxes));
-  const stepCard = () => marks.cards.find((c) => !c.picture && samePlace(c.boxes, now()?.boxes));
+  const stepHighlight = (n = step) => marks.highlights.find((m) => samePlace(m.boxes, data.steps?.[n]?.boxes));
+  const stepCard = (n = step) => marks.cards.find((c) => !c.picture && samePlace(c.boxes, data.steps?.[n]?.boxes));
 
+  /** The buttons under an explanation. When reading there is a set under every step. */
   function drawKeep() {
-    const place = lecturePane.querySelector(".keep");
-    if (!place) return;
-    place.replaceChildren(
-      h("button", { class: "button", type: "button", title: "H", "aria-pressed": String(Boolean(stepHighlight())), onclick: highlightStep }, stepHighlight() ? "Highlighted" : "Highlight"),
-      h("button", { class: "button", type: "button", title: "C", "aria-pressed": String(Boolean(stepCard())), onclick: clipStep }, stepCard() ? "Clipped" : "Clip for revision"),
-      data.status === "ready" && data.steps.length > 1 && h("button", { class: "button plain", type: "button", title: "Save every step's flashcard on this page at once", onclick: saveAllPageCards }, "Save all cards"));
+    for (const place of lecturePane.querySelectorAll(".keep")) {
+      const n = Number(place.dataset.step);
+      const on = (action) => () => { if (n !== step) focusStep(n); action(); };
+      place.replaceChildren(
+        h("button", { class: "button", type: "button", title: "H", "aria-pressed": String(Boolean(stepHighlight(n))), onclick: on(highlightStep) }, stepHighlight(n) ? "Highlighted" : "Highlight"),
+        h("button", { class: "button", type: "button", title: "C", "aria-pressed": String(Boolean(stepCard(n))), onclick: on(clipStep) }, stepCard(n) ? "Card kept" : "Keep as card"));
+    }
   }
 
   async function saveAllPageCards() {
     try {
       const res = await api(`/docs/${id}/pages/${page}/cards/from-lecture`, { method: "POST", body: { mode } });
       await loadMarks();
-      if (res.added > 0) say(`Saved ${res.added} ${res.added === 1 ? "card" : "cards"}${res.skipped ? ` (${res.skipped} already kept)` : ""}.`);
-      else say("All cards from this page are already saved.");
+      say(res.added ? `Kept ${many(res.added, "card")}.` : "Every card of this page is kept already.");
     } catch (error) {
       say(error.message);
     }
@@ -467,7 +491,7 @@ export async function player(root, id, stillHere, to = {}) {
     const old = stepCard();
     if (old) return change(old);
     const card = await keep(() => addCard({ boxes: current.boxes, q: current.card.q, a: current.card.a, tag: current.exam_tag }));
-    if (card) say(`Clipped: ${card.q}`, ["Change", () => change(card)], ["Undo", () => drop("cards", card)]);
+    if (card) say(`Card kept: ${card.q}`, ["Change", () => change(card)], ["Undo", () => drop("cards", card)]);
   }
 
   /** Stop the voice while a dialog is open, and go on after it. */
@@ -491,8 +515,8 @@ export async function player(root, id, stillHere, to = {}) {
       backgroundSize: `${100 / size[0]}% ${100 / size[1]}%`, backgroundPosition: `${at(0)}% ${at(1)}%` });
     const step = data.steps?.find((s) => s.boxes.some((b) => boxes.some((a) => samePlace(a, b))));
     await paused(async () => {
-      const written = await writeCard({ title: "Clip for revision", q: term ? `${term}: what do you remember?` : "", a: rest ?? text, picture: preview });
-      if (written && await keep(() => addCard({ boxes, ...written, tag: step?.exam_tag ?? "none", picture: area }))) say("Clipped for revision.");
+      const written = await writeCard({ title: "Keep as a card", q: term ? `${term}: what do you remember?` : "", a: rest ?? text, picture: preview });
+      if (written && await keep(() => addCard({ boxes, ...written, tag: step?.exam_tag ?? "none", picture: area }))) say("Card kept.");
     });
   }
 
@@ -520,7 +544,7 @@ export async function player(root, id, stillHere, to = {}) {
     tools.replaceChildren(
       under.length ? tool("Remove highlight", () => { unselect(); keep(() => Promise.all(under.map((m) => api(`/highlights/${m.id}`, { method: "DELETE" })))); })
         : tool("Highlight", () => { const { boxes, text } = selection; unselect(); keep(() => addHighlight(boxes, text)); }),
-      tool("Clip for revision", clipArea), tool("Cancel", unselect));
+      tool("Keep as card", clipArea), tool("Cancel", unselect));
     tools.hidden = false;
     const sheet = paper.getBoundingClientRect(), room = stage.getBoundingClientRect();
     const left = sheet.left - room.left + area[0] * sheet.width, below = sheet.top - room.top + area[3] * sheet.height + 8;
@@ -566,20 +590,20 @@ export async function player(root, id, stillHere, to = {}) {
   }, true);
 
   // ---------------------------------------------------------------- playing
-  const sounding = () => !audio.paused || clock !== 0;
+  const sounding = () => !audio.paused || ticker !== 0;
 
   function silence() {
     audio.pause();
-    clearInterval(clock);
+    clearInterval(ticker);
     clearTimeout(stepTimer);
-    clock = stepTimer = clockAt = 0;
+    ticker = stepTimer = clockAt = 0;
     loaded = "";
   }
 
   /** Begin or go on with the current step, if it is ready and the student wants to listen. */
   function start() {
     const current = now();
-    if (!current || ended) return drawButtons();
+    if (!current || ended || view === "read") return drawButtons();
     if (current.audio) {
       if (loaded !== current.audio) {
         loaded = current.audio;
@@ -594,12 +618,12 @@ export async function player(root, id, stillHere, to = {}) {
           if (error.name === "NotAllowedError") { playing = false; drawButtons(); }
         });
       }
-    } else if (data.voice_trouble && playing && !clock) {
+    } else if (data.voice_trouble && playing && !ticker) {
       const length = current.narration.split(/\s+/).length / 2.5;
-      clock = setInterval(() => {
+      ticker = setInterval(() => {
         clockAt += (0.1 * speed) / length;
         progress(clockAt);
-        if (clockAt >= 1) { clearInterval(clock); clock = 0; stepOver(); }
+        if (clockAt >= 1) { clearInterval(ticker); ticker = 0; stepOver(); }
       }, 100);
     }
     drawButtons();
@@ -607,6 +631,7 @@ export async function player(root, id, stillHere, to = {}) {
 
   function stepOver() {
     progress(1);
+    if (step === data.steps?.length - 1) studiedPage();
     if (loopStep && !ended) {
       stepTimer = setTimeout(() => { stepTimer = 0; go(step); }, PAUSE / speed);
       return;
@@ -623,6 +648,7 @@ export async function player(root, id, stillHere, to = {}) {
   audio.addEventListener("timeupdate", () => { if (audio.duration && loaded) progress(audio.currentTime / audio.duration); });
 
   function go(wanted) {
+    if (view === "read" && !ended) return focusStep(wanted, true);
     silence();
     unselect();
     ended = false;
@@ -642,21 +668,22 @@ export async function player(root, id, stillHere, to = {}) {
   }
 
   function toggle() {
-    if (ended) { playing = true; return open(doc.first); }
+    if (ended) { playing = view === "listen"; return open(doc.first); }
+    if (view === "read") return move(1);
     playing = !playing;
     if (playing) {
       if (!stepTimer) start();
     } else {
       audio.pause();
-      clearInterval(clock);
-      clock = 0;
+      clearInterval(ticker);
+      ticker = 0;
       if (stepTimer) { clearTimeout(stepTimer); stepTimer = 0; }
     }
     drawButtons();
   }
 
   function repeat() {
-    if (!now()) return;
+    if (!now() || view === "read") return;
     playing = true;
     go(step);
   }
@@ -704,7 +731,62 @@ export async function player(root, id, stillHere, to = {}) {
 
   let sentences = [];
 
+  const factsOf = (s) => [
+    s.key_facts.length > 0 && h("section", { class: "notes" }, h("h2", {}, "Worth remembering"), h("ul", {}, s.key_facts.map((f) => h("li", {}, f))),
+      s.doubtful.length > 0 && h("p", { class: "doubt" }, `Check on the page: ${s.doubtful.join(", ")} is not in the highlighted lines.`)),
+    s.background && h("section", { class: "notes outside" }, h("h2", {}, "Not in the PDF"), h("p", {}, s.background))];
+  const tagOf = (s) => TAGS[s.exam_tag] && h("span", { class: `tag ${s.exam_tag}` }, TAGS[s.exam_tag]);
+
+  // ---------------------------------------------------------------- reading
+  let gliding = 0; // while the app itself scrolls, the scroll position says nothing about the student
+
+  function drawReading() {
+    sentences = [];
+    lecturePane.replaceChildren(...data.steps.map((s, n) => h("section", { class: "read-step", onclick: (event) => { if (n !== step && !event.target.closest("button")) focusStep(n); } },
+      h("div", { class: "where" }, h("span", {}, `${n + 1} of ${data.steps.length}`), tagOf(s)), h("h2", {}, s.heading), h("p", { class: "caption" }, s.narration),
+      factsOf(s), h("div", { class: "keep", "data-step": String(n) }))),
+    h("div", { class: "read-end" }, h("button", { class: "button main", type: "button", onclick: () => { studiedPage(); turn(1); } }, page < doc.last ? "Next page" : "Finish"),
+      h("a", { class: "button", href: `#/test/${id}/${page}/${page}` }, "Test me on this page")));
+    drawKeep();
+    focusStep(step, true, true);
+  }
+
+  /** Make a step the current one without drawing the text again. */
+  function focusStep(n, scroll = false, first = false) {
+    const el = lecturePane.children[n];
+    if (!data.steps?.[n] || !el) return;
+    const moved = n !== step;
+    step = n;
+    if (moved) unselect();
+    [...lecturePane.children].forEach((child, i) => child.classList.toggle("now", i === n));
+    if (scroll) {
+      clearTimeout(gliding);
+      gliding = setTimeout(() => { gliding = 0; }, first ? 80 : 600);
+      lecturePane.scrollTo({ top: n ? el.offsetTop - 12 : 0, behavior: first ? "instant" : "smooth" });
+    }
+    if (moved || first) { pan = { x: 0, y: 0 }; fit(); drawSpotlight(); }
+    drawSteps();
+    drawButtons();
+    drawMeter();
+    clearTimeout(readTimer);
+    readTimer = setTimeout(() => {
+      if (n === data.steps?.length - 1) studiedPage();
+      if (moved) poll(); // remembers the place
+    }, 1500);
+  }
+
+  function followScroll() {
+    if (view !== "read" || gliding || data.status !== "ready" || ended) return;
+    const line = lecturePane.scrollTop + lecturePane.clientHeight * 0.3;
+    const atEnd = lecturePane.scrollTop + lecturePane.clientHeight >= lecturePane.scrollHeight - 4;
+    let n = 0;
+    data.steps.forEach((_, i) => { if (lecturePane.children[i].offsetTop <= line) n = i; });
+    if (atEnd && lecturePane.scrollTop > 0) n = data.steps.length - 1;
+    if (n !== step) focusStep(n);
+  }
+
   function drawBoard() {
+    if (view === "read") return drawReading();
     const current = now();
     let from = 0;
     sentences = (current.narration.match(/.+?(?:[.!?]+["”’)]*(?=\s+[A-Z₹“"'])|$)/gs) ?? [current.narration]).map((text) => {
@@ -714,19 +796,15 @@ export async function player(root, id, stillHere, to = {}) {
     });
     sentences.forEach((s) => { s.from /= from || 1; });
     lecturePane.replaceChildren(...[
-      h("div", { class: "where" }, h("span", {}, `${step + 1} of ${data.steps.length}`),
-        h("span", { class: "pct" }, ""), TAGS[current.exam_tag] && h("span", { class: `tag ${current.exam_tag}` }, TAGS[current.exam_tag])),
+      h("div", { class: "where" }, h("span", {}, `${step + 1} of ${data.steps.length}`), tagOf(current)),
       h("h1", {}, current.heading),
       h("p", { class: "caption" }, sentences.map((s) => s.el)),
+      h("p", { class: "hint notice", role: "status" }),
+      h("div", { class: "keep", "data-step": String(step) }),
+      ...factsOf(current),
       data.steps.length > 1 && h("nav", { class: "outline", "aria-label": "Steps on this page" },
         data.steps.map((s, n) => h("button", { type: "button", class: n === step ? "now" : "",
           "aria-current": n === step ? "step" : undefined, onclick: () => go(n) }, `${n + 1}. ${s.heading}`))),
-      h("p", { class: "hint notice", role: "status" }),
-      h("div", { class: "keep" }),
-      current.key_facts.length > 0 && h("section", { class: "notes" }, h("h2", {}, "Worth remembering"),
-        h("ul", {}, current.key_facts.map((f) => h("li", {}, f))),
-        current.doubtful.length > 0 && h("p", { class: "doubt" }, `Check on the page: ${current.doubtful.join(", ")} is not in the highlighted lines.`)),
-      current.background && h("section", { class: "notes outside" }, h("h2", {}, "Not in the PDF"), h("p", {}, current.background)),
     ].filter(Boolean));
     lecturePane.scrollTop = 0;
     progress(0);
@@ -749,8 +827,6 @@ export async function player(root, id, stillHere, to = {}) {
     });
     const fill = steps.children[step]?.querySelector("b");
     if (fill) fill.style.width = `${Math.min(1, share) * 100}%`;
-    const pct = lecturePane.querySelector(".pct");
-    if (pct) pct.textContent = share > 0 && share < 1 ? `${Math.round(share * 100)}%` : "";
     drawMeter(share);
   }
 
@@ -778,52 +854,33 @@ export async function player(root, id, stillHere, to = {}) {
     }
     elapsed = Math.min(elapsed, total || elapsed);
     const left = Math.max(0, total - elapsed);
-    const pct = total > 0 ? Math.min(100, (elapsed / total) * 100) : 0;
     const approx = p.exact ? "" : "~";
-    const pageOf = `Page ${page - doc.first + 1} of ${p.total_pages}`;
-    const stepOf = data.status === "ready" && data.steps?.length ? ` · Step ${step + 1} of ${data.steps.length}` : "";
-    meterFill.style.width = `${pct}%`;
-    meterTime.textContent = total > 0 ? `${clock(elapsed)} / ${approx}${clock(total)}` : "Length not known yet";
-    meterWhere.textContent = `${pageOf}${stepOf}`;
-    meterLeft.textContent = total > 0
-      ? `${Math.round(pct)}% · ${approx}${spoken(left / speed)} left${speed !== 1 ? ` at ${speed}×` : ""}`
-      : "";
-    meter.title = p.complete
-      ? `Whole lecture: ${approx}${spoken(total)} at normal speed (${p.prepared_pages} pages${p.skipped_pages ? `, ${p.skipped_pages} skipped` : ""}). Click for the page-by-page map.`
-      : `${p.prepared_pages} of ${p.total_pages} pages prepared (${spoken(p.prepared_seconds)}). The total is estimated from them until every page is ready. Click for the map.`;
+    if (view === "read") {
+      meterTime.textContent = `Page ${page} of ${doc.last}`;
+      meterLeft.textContent = many(Math.max(0, doc.last - page), "page left", "pages left");
+      return;
+    }
+    meterTime.textContent = total > 0 ? `${clock(elapsed)} / ${approx}${clock(total)}` : `Page ${page} of ${doc.last}`;
+    meterLeft.textContent = total > 0 ? `${approx}${spoken(left / speed)} left${speed !== 1 ? ` at ${speed}×` : ""}` : "";
   }
 
   async function showMap() {
     let info;
     try { info = await api(`/docs/${id}/progress?mode=${mode}`); } catch (error) { return say(error.message); }
-    const approx = info.exact ? "" : "~";
-    const rows = info.pages.map((pg) => {
-      const here = pg.page === page;
-      const passed = pg.page < page;
-      const label = pg.status === "ready" ? `${pg.exact ? "" : "~"}${clock(pg.seconds)}`
-        : pg.status === "skipped" ? "skipped" : "not ready";
-      return h("li", { class: `${here ? "here" : ""} ${passed ? "passed" : ""} ${pg.status}` },
-        h("button", { type: "button", disabled: pg.status === "skipped", onclick: () => { close(); if (pg.page !== page) open(pg.page); } },
-          h("span", { class: "map-page" }, `p.${pg.page}`),
-          h("span", { class: "map-title" }, pg.title || (pg.status === "unprepared" ? "Not prepared yet" : "")),
-          h("span", { class: "map-steps" }, pg.steps ? `${pg.steps} steps` : ""),
-          h("span", { class: "map-time" }, label)));
-    });
+    const rows = info.pages.map((pg) => h("li", { class: `${pg.page === page ? "here" : ""} ${pg.status}` },
+      h("button", { type: "button", disabled: pg.status === "skipped", onclick: () => { close(); if (pg.page !== page || ended) open(pg.page); } },
+        h("span", {}, String(pg.page)),
+        h("span", { class: "map-title" }, pg.title || "Not prepared yet"),
+        h("span", { class: pg.studied ? "done" : "" }, pg.studied ? "Studied" : pg.status === "skipped" ? "Skipped" : pg.status === "ready" ? `${pg.exact ? "" : "~"}${clock(pg.seconds)}` : ""))));
     let close = () => {};
-    paused(() => ask((done) => {
+    const dialog = paused(() => ask((done) => {
       close = () => done(null);
-      return [h("div", { class: "lecture-map" },
-        h("header", {}, h("h2", {}, "Lecture map"), h("button", { class: "button plain", type: "button", onclick: () => done(null) }, "Close")),
-        h("div", { class: "map-summary" },
-          h("div", { class: "stat-card gold" }, h("strong", {}, `${approx}${spoken(info.estimated_total_seconds)}`), h("span", {}, "Total length")),
-          h("div", { class: "stat-card teal" }, h("strong", {}, spoken(info.elapsed_seconds)), h("span", {}, "Behind you")),
-          h("div", { class: "stat-card" }, h("strong", {}, `${approx}${spoken(info.remaining_seconds)}`), h("span", {}, "Ahead")),
-          h("div", { class: "stat-card" }, h("strong", {}, `${info.pct}%`), h("span", {}, "Done"))),
-        h("p", { class: "hint" }, info.complete
-          ? `All ${info.total_pages} pages are prepared (${info.mode} pace). Times are at normal speed${info.exact ? ", measured from the recordings" : "; pages without a recording yet are estimated from their words"}.`
-          : `${info.prepared_pages} of ${info.total_pages} pages are prepared (${info.mode} pace). The total is estimated from them; build the whole lecture from the library for an exact figure.`),
-        h("ol", { class: "map-list" }, rows))];
+      return [h("header", {}, h("h2", {}, "All pages"), h("button", { class: "button", type: "button", onclick: () => done(null) }, "Close")),
+        h("p", { class: "hint" }, `${info.pages.filter((pg) => pg.studied).length} of ${info.total_pages} studied, ${info.prepared_pages + info.skipped_pages} prepared, ${info.exact ? "" : "about "}${spoken(info.estimated_total_seconds)} in all.`),
+        h("ol", { class: "map-list" }, rows)];
     }, "map-dialog"));
+    document.querySelector(".map-list .here")?.scrollIntoView({ block: "center" });
+    await dialog;
   }
 
   // ------------------------------------------------------- Ask Tutor & Quiz
@@ -844,18 +901,18 @@ export async function player(root, id, stillHere, to = {}) {
   async function sendTutorQuestion(text) {
     const question = text.trim();
     if (!question || tutorBusy) return;
+    const mine = visit, asked = page;
+    let problem = "";
     tutorBusy = true;
     drawTutor("", question);
     try {
-      const res = await api(`/docs/${id}/pages/${page}/tutor`, { method: "POST", body: { question, step: data.status === "ready" ? step : null } });
-      tutorMessages = res.messages || [];
-      tutorLoadedPage = page;
-      drawTutor();
+      const res = await api(`/docs/${id}/pages/${asked}/tutor`, { method: "POST", body: { question, step: data.status === "ready" ? step : null } });
+      if (mine === visit) { tutorMessages = res.messages || []; tutorLoadedPage = asked; }
     } catch (error) {
-      drawTutor(error.message);
-    } finally {
-      tutorBusy = false;
+      problem = error.message;
     }
+    tutorBusy = false;
+    if (stillHere()) drawTutor(mine === visit ? problem : "", problem && mine === visit ? question : "");
   }
 
   function makeCardFromTutor(answerText, questionText = "") {
@@ -868,41 +925,30 @@ export async function player(root, id, stillHere, to = {}) {
   }
 
   function drawTutor(errMsg = "", pendingQ = "") {
-    const chatList = h("div", { class: "chat-list" },
-      tutorMessages.length === 0 && !pendingQ && h("p", { class: "hint" }, "Ask anything about page " + page + ". Uses your free teacher model and saves the Q&A here."),
-      tutorMessages.map((m, idx) => {
-        const prevUser = m.role === "assistant" && idx > 0 && tutorMessages[idx - 1].role === "user" ? tutorMessages[idx - 1].content : "";
-        return h("div", { class: `msg ${m.role}` }, m.content,
-          m.role === "assistant" && h("div", { class: "msg-actions" },
-            h("button", { class: "button plain", type: "button", onclick: () => makeCardFromTutor(m.content, prevUser) }, "+ Save as card")));
+    const ask = (label, question = label) => h("button", { class: "chip", type: "button", disabled: tutorBusy, onclick: () => sendTutorQuestion(question) }, label);
+    const chat = h("div", { class: "chat" },
+      tutorMessages.map((m, n) => {
+        const question = m.role === "assistant" && tutorMessages[n - 1]?.role === "user" ? tutorMessages[n - 1].content : "";
+        return h("div", { class: `msg ${m.role}` }, m.content, m.role === "assistant" && h("div", {}, h("button", { class: "button plain", type: "button", onclick: () => makeCardFromTutor(m.content, question) }, "Keep as card")));
       }),
       pendingQ && h("div", { class: "msg user" }, pendingQ),
-      tutorBusy && h("div", { class: "msg assistant" }, "Thinking…"));
-
-    const input = h("textarea", { placeholder: "Ask a doubt about this page…", rows: "2", disabled: tutorBusy,
+      tutorBusy && h("p", { class: "hint", role: "status" }, "Thinking…"),
+      errMsg && h("p", { class: "error", role: "alert" }, errMsg));
+    const input = h("textarea", { placeholder: "Your question", "aria-label": "Your question", rows: "2", disabled: tutorBusy,
       onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendTutorQuestion(input.value); } } });
-    const chips = [
-      "Explain this simpler",
-      "Give a concrete example",
-      "Any Prelims trap here?",
-      "How to use this in Mains?",
-    ].map((prompt) => h("button", { class: "chip", type: "button", disabled: tutorBusy, onclick: () => sendTutorQuestion(prompt) }, prompt));
-
-    tutorPane.replaceChildren(h("div", { class: "tutor-pane" },
-      h("div", { class: "tutor-head" },
-        h("h2", {}, "Ask the Tutor"),
-        tutorMessages.length > 0 && h("button", { class: "button plain", type: "button", onclick: async () => {
-          await api(`/docs/${id}/pages/${page}/tutor`, { method: "DELETE" });
+    if (errMsg) input.value = pendingQ; // nothing typed is lost
+    tutorPane.replaceChildren(h("div", { class: "pane asking" },
+      h("div", { class: "row", style: "justify-content: space-between" }, h("h2", {}, `Ask about page ${page}`),
+        tutorMessages.length > 0 && removeButton("Clear all answers?", async () => {
+          await api(`/docs/${id}/pages/${page}/tutor`, { method: "DELETE" }).catch((error) => say(error.message));
           tutorMessages = [];
           drawTutor();
-        } }, "Clear")),
-      h("div", { class: "chips" }, chips),
-      chatList,
-      errMsg && h("p", { class: "error", role: "alert" }, errMsg),
-      h("form", { class: "tutor-form", onsubmit: (e) => { e.preventDefault(); sendTutorQuestion(input.value); } },
-        input,
-        h("button", { class: "button main", type: "submit", disabled: tutorBusy }, tutorBusy ? "Asking…" : "Ask Tutor"))));
-    chatList.scrollTop = chatList.scrollHeight;
+        }, "Clear")),
+      h("div", { class: "chips" }, ask("Explain it simpler", "Explain the current step in simpler words."), ask("Give an example"), ask("Prelims traps", "What could Prelims ask here, and what are the traps?"), ask("Use in Mains", "How can I use this in a Mains answer?")),
+      chat,
+      h("form", { class: "ask-form", onsubmit: (e) => { e.preventDefault(); sendTutorQuestion(input.value); } }, input,
+        h("div", { class: "row" }, h("button", { class: "button main", disabled: tutorBusy }, "Ask"), h("span", { class: "hint" }, `${labelOf(engine)} answers`)))));
+    tutorPane.scrollTop = tutorPane.scrollHeight;
   }
 
   async function loadQuiz(targetPage) {
@@ -924,20 +970,18 @@ export async function player(root, id, stillHere, to = {}) {
 
   async function generateQuiz(refresh = false) {
     if (quizBusy) return;
+    const mine = visit, asked = page;
+    let problem = "";
     quizBusy = true;
     drawQuiz();
     try {
-      const res = await api(`/docs/${id}/pages/${page}/quiz`, { method: "POST", body: { mode, refresh } });
-      quizData = res;
-      quizLoadedKey = `${page}:${mode}`;
-      quizAnswers = {};
-      quizSubmitted = false;
-      drawQuiz();
+      const res = await api(`/docs/${id}/pages/${asked}/quiz`, { method: "POST", body: { mode, refresh } });
+      if (mine === visit) { quizData = res; quizLoadedKey = `${asked}:${mode}`; quizAnswers = {}; quizSubmitted = false; }
     } catch (error) {
-      drawQuiz(error.message);
-    } finally {
-      quizBusy = false;
+      problem = error.message;
     }
+    quizBusy = false;
+    if (stillHere()) drawQuiz(mine === visit ? problem : "");
   }
 
   async function submitQuiz() {
@@ -948,7 +992,6 @@ export async function player(root, id, stillHere, to = {}) {
     drawQuiz();
     try {
       await api(`/docs/${id}/pages/${page}/quiz/attempt`, { method: "POST", body: { score, total } });
-      say(`Quiz scored ${score}/${total} — logged to your Voyage Log!`);
     } catch (error) {
       say(error.message);
     }
@@ -958,63 +1001,33 @@ export async function player(root, id, stillHere, to = {}) {
     const boxes = (!ended && now()?.boxes?.length ? now().boxes : [[0.05, 0.05, 0.95, 0.15]]);
     const ans = `${item.options[item.correct]} — ${item.explanation}`;
     keep(() => addCard({ boxes, q: item.q, a: ans, tag: item.exam_tag || "none" }))
-      .then((c) => { if (c) say("Saved quiz question as flashcard."); });
+      .then((c) => { if (c) say("Card kept."); });
   }
 
   function drawQuiz(errMsg = "") {
-    if (quizBusy) {
-      quizPane.replaceChildren(h("div", { class: "quiz-pane" },
-        h("h2", {}, "Crafting Page Quiz…"),
-        h("p", { class: "hint" }, "Your free AI teacher is writing UPSC-style multiple-choice questions from page " + page + ".")));
-      return;
-    }
-    if (!quizData || quizData.status === "empty") {
-      quizPane.replaceChildren(h("div", { class: "quiz-pane" },
-        h("div", { class: "quiz-head" }, h("h2", {}, "Practice Quiz")),
-        h("p", { class: "hint" }, "Test yourself on page " + page + " with AI-generated UPSC-style MCQs. Quizzes are saved locally so retakes work offline and for free."),
-        errMsg && h("p", { class: "error", role: "alert" }, errMsg),
-        h("button", { class: "button main", type: "button", onclick: () => generateQuiz(false) }, "Generate Quiz for Page " + page)));
-      return;
-    }
-    const questions = quizData.questions || [];
-    const answeredAll = questions.length > 0 && questions.every((_, i) => quizAnswers[i] !== undefined);
-    const score = questions.reduce((acc, q, i) => acc + (quizAnswers[i] === q.correct ? 1 : 0), 0);
-
-    quizPane.replaceChildren(h("div", { class: "quiz-pane" },
-      h("div", { class: "quiz-head" },
-        h("h2", {}, quizData.title || `Page ${page} Quiz`),
-        h("button", { class: "button plain", type: "button", onclick: () => generateQuiz(true) }, "New quiz")),
+    const questions = quizData?.questions ?? [];
+    const score = questions.filter((q, i) => quizAnswers[i] === q.correct).length;
+    const left = questions.filter((_, i) => quizAnswers[i] === undefined).length;
+    const ready = data.status === "ready" && !ended;
+    quizPane.replaceChildren(h("div", { class: "pane" },
+      h("h2", {}, "From memory"), h("p", { class: "hint" }, "The questions that came with this page. What you miss is kept as a card."),
+      h("div", { class: "row" }, ready ? h("a", { class: "button main", href: `#/test/${id}/${page}/${page}` }, `Answer ${many(data.steps.length, "question")}`) : h("p", { class: "hint" }, "Ready once the page is explained."),
+        ready && h("button", { class: "button", type: "button", onclick: saveAllPageCards }, "Keep every card")),
+      h("h2", { class: "apart" }, "Exam questions"), h("p", { class: "hint" }, quizBusy ? "" : questions.length ? quizData.title : `${labelOf(engine)} writes multiple-choice questions about this page. They stay stored.`),
+      quizBusy && h("p", { role: "status" }, `${labelOf(engine)} is writing questions. This can take a minute.`),
       errMsg && h("p", { class: "error", role: "alert" }, errMsg),
-      quizSubmitted && h("div", { class: "quiz-score" },
-        h("strong", {}, `Score: ${score} / ${questions.length}`),
-        h("button", { class: "button", type: "button", onclick: () => { quizAnswers = {}; quizSubmitted = false; drawQuiz(); } }, "Retake")),
-      questions.map((item, qIdx) => {
-        const picked = quizAnswers[qIdx];
-        return h("article", { class: "quiz-card" },
-          h("h3", {}, `${qIdx + 1}. ${item.q}`),
-          h("div", { class: "quiz-opts" },
-            item.options.map((opt, oIdx) => {
-              const cls = ["quiz-opt"];
-              if (quizSubmitted) {
-                if (oIdx === item.correct) cls.push("right");
-                else if (picked === oIdx) cls.push("wrong");
-              } else if (picked === oIdx) {
-                cls.push("right");
-              }
-              return h("button", {
-                class: cls.join(" "),
-                type: "button",
-                disabled: quizSubmitted,
-                onclick: () => { quizAnswers[qIdx] = oIdx; drawQuiz(); },
-              }, `${"ABCD"[oIdx]}. ${opt}`);
-            })),
-          quizSubmitted && h("div", { class: "quiz-exp" },
-            h("p", {}, item.explanation),
-            h("div", { class: "msg-actions" },
-              h("button", { class: "button plain", type: "button", onclick: () => saveQuizQuestionAsCard(item) }, "+ Save as card"))));
-      }),
-      !quizSubmitted && h("button", { class: "button main", type: "button", disabled: !answeredAll, onclick: submitQuiz },
-        answeredAll ? "Check Answers" : `Answer all ${questions.length} questions`)));
+      !quizBusy && !questions.length && h("div", {}, h("button", { class: "button", type: "button", onclick: () => generateQuiz(false) }, "Write questions")),
+      !quizBusy && questions.length > 0 && h("div", { class: "quiz" }, questions.map((item, n) => h("article", {}, h("h3", {}, `${n + 1}. ${item.q}`),
+        h("div", { class: "options" }, item.options.map((text, o) => {
+          const look = quizSubmitted ? (o === item.correct ? "right" : quizAnswers[n] === o ? "wrong" : "") : quizAnswers[n] === o ? "picked-one" : "";
+          return h("button", { class: `option ${look}`, type: "button", disabled: quizSubmitted, "aria-pressed": String(quizAnswers[n] === o), onclick: () => { quizAnswers[n] = o; drawQuiz(); } },
+            `${"ABCD"[o]}. ${text}`, look === "right" && " (right answer)", look === "wrong" && " (your answer)");
+        })),
+        quizSubmitted && h("p", { class: "why" }, item.explanation, " ", h("button", { class: "button plain", type: "button", onclick: () => saveQuizQuestionAsCard(item) }, "Keep as card")))),
+      quizSubmitted ? h("div", { class: "row" }, h("strong", {}, `${score} of ${questions.length} right`),
+        h("button", { class: "button", type: "button", onclick: () => { quizAnswers = {}; quizSubmitted = false; drawQuiz(); } }, "Try again"),
+        h("button", { class: "button plain", type: "button", onclick: () => generateQuiz(true) }, "New questions"))
+        : h("div", {}, h("button", { class: "button main", type: "button", disabled: left > 0, onclick: submitQuiz }, left ? `${many(left, "question")} left` : "Check answers")))));
   }
 
   const labelOf = (key) => engines.find((e) => e.id === key)?.label ?? "The teacher";
@@ -1022,17 +1035,16 @@ export async function player(root, id, stillHere, to = {}) {
   function drawState() {
     const heading = (title, ...rest) => lecturePane.replaceChildren(h("div", { class: "state", role: "status" }, h("h1", {}, title), ...rest));
     if (ended) {
-      return heading("End of the lesson", h("p", {}, `You reached page ${doc.last}.`),
-        h("div", { class: "row" }, h("a", { class: "button main", href: `#/revise/${id}` }, "Revise"), h("a", { class: "button", href: "#/" }, "All documents"),
-          h("a", { class: "button", href: `/api/docs/${id}/transcript?mode=${mode}` }, "Download notes"),
-          h("button", { class: "button", type: "button", onclick: () => { playing = true; open(doc.first); } }, "Start again")));
+      return heading("End of the lecture", h("p", {}, `You reached page ${doc.last}. Now see what stayed.`),
+        h("div", { class: "row" }, h("a", { class: "button main", href: `#/test/${id}` }, "Test me"), h("a", { class: "button", href: `#/sheet/${id}` }, "Cheat sheet"),
+          h("button", { class: "button", type: "button", onclick: () => { playing = view === "listen"; open(doc.first); } }, "Start again")));
     }
     if (data.status === "trouble") {
       const others = engines.filter((e) => e.installed && e.id !== engine);
       const titles = { limit: `${labelOf(data.engine)} is busy or has reached its limit`, signed_out: `${labelOf(data.engine)} needs you to sign in`,
         offline: "No internet connection", missing: `${labelOf(data.engine)} is not installed` };
       return heading(titles[data.kind] ?? `Page ${data.page} could not be explained`,
-        h("p", {}, "Pages that are ready still play. Try again, or let another teacher go on from here."),
+        h("p", {}, `Pages that are ready still play.${data.retry_in ? ` The app tries again by itself in ${spoken(data.retry_in)}.` : ""} Another teacher can go on from here.`),
         h("div", { class: "row" },
           h("button", { class: "button main", type: "button", onclick: async () => { await api(`/docs/${id}/retry`, { method: "POST" }).catch(() => {}); poll(); } }, "Try again"),
           others.map((e) => h("button", { class: "button", type: "button", onclick: () => useEngine(e.id) }, `Use ${e.label}`))),
@@ -1041,10 +1053,10 @@ export async function player(root, id, stillHere, to = {}) {
     if (data.status === "lost") return heading("Connection lost", h("p", {}, data.message));
     const busy = data.busy;
     const stale = (data.seconds || 0) > 240
-      ? " This is taking unusually long — some teachers are busy or slow, and a page gives up after about 7 minutes. You can switch teacher above."
+      ? " This is unusually long. It gives up after about 7 minutes. You can choose another teacher in the options."
       : "";
     const text = data.status !== "working"
-      ? busy ? `Waiting its turn — the teacher is busy with page ${busy.page} (${busy.stage}, ${busy.seconds} s so far). Pages are made one at a time, so this one follows next.`
+      ? busy ? `The teacher is on page ${busy.page} (${busy.seconds} s so far). This page is next.`
              : "It is next in line."
       : data.stage === "reading" ? `Finding the text on the page. ${data.seconds ? `${data.seconds} s so far.` : ""}${stale}`
       : `${labelOf(engine)} is explaining it${doc.effort ? ` (${doc.effort} effort)` : ""}. This usually takes about half a minute. ${data.seconds ? `${data.seconds} s so far.` : ""}${stale}`;
@@ -1078,12 +1090,10 @@ export async function player(root, id, stillHere, to = {}) {
     speeds.value = String(speed);
     teacher.value = engine;
     voiceSelect.value = doc.voice || "heart";
-    teacher.title = `Teacher: ${engines.find((e) => e.id === engine)?.label ?? engine}${doc.model ? ` (${doc.model})` : ""}. Pages not ready yet will use it`;
-    notesLink.href = `/api/docs/${id}/transcript?mode=${mode}`;
-    boardButton.title = theater ? "Show the side panel (T)" : "Hide the side panel (T)";
+    pageTitle.textContent = data.title || (data.status === "ready" ? doc.name : `Page ${page}`);
+    docTitle.hidden = pageTitle.textContent === doc.name;
     pageInput.value = page;
-    modes.forEach((b, n) => b.setAttribute("aria-pressed", String(mode === ["quick", "full"][n])));
-    repeatButton.disabled = !now() || ended;
+    pace.choose(mode);
     backButton.disabled = !ended && page === doc.first && step === 0;
     nextButton.disabled = ended;
   }
@@ -1098,6 +1108,7 @@ export async function player(root, id, stillHere, to = {}) {
     else drawState();
     drawButtons();
     drawMeter();
+    if (activeTab === "quiz") loadQuiz(page); // it says whether the page is ready
   }
 
   // ------------------------------------------------------------------- keys
@@ -1106,7 +1117,7 @@ export async function player(root, id, stillHere, to = {}) {
     const action = {
       " ": toggle, ArrowLeft: () => (event.shiftKey ? turn(-1) : move(-1)), ArrowRight: () => (event.shiftKey ? turn(1) : move(1)),
       r: repeat, m: mute, z: zoom, h: highlightStep, c: clipStep, Escape: selection ? unselect : null,
-      f: fullscreen, t: toggleTheater,
+      f: fullscreen, t: toggleTheater, p: showMap, v: () => setView(view === "read" ? "listen" : "read"),
       l: () => { loopStep = !loopStep; saved.set("loop", loopStep ? "yes" : "no"); applyView(); },
       "[": () => stepSpeed(-1), "]": () => stepSpeed(1), "0": () => setSpeed(1),
       "+": () => setCap(capScale + 0.1), "=": () => setCap(capScale + 0.1), "-": () => setCap(capScale - 0.1),
@@ -1127,6 +1138,8 @@ export async function player(root, id, stillHere, to = {}) {
     silence();
     clearTimeout(pollTimer);
     clearTimeout(toastTimer);
+    clearTimeout(readTimer);
+    clearTimeout(gliding);
     audio.removeAttribute("src");
     removeEventListener("keydown", keys);
     resizer.disconnect();

@@ -59,6 +59,7 @@ def _engine():
         raise VoiceError(f"The voice could not be loaded: {exc}") from exc
 
 
+@lru_cache(maxsize=8192)
 def key(text: str, voice: str = VOICE) -> str:
     """Names the recording of a text in one voice, so the same words are never recorded twice per voice."""
     return hashlib.sha1(f"{resolve(voice)}\n{DELIVERY}\n{speakable(text)}".encode()).hexdigest()[:20]

@@ -1,6 +1,6 @@
 # StarkRapidStudy
 
-**Turns a PDF into a lecture.** An AI teacher explains each page aloud while the part it is talking about lights up. Keep what matters as highlights and cards, and revise them later.
+**Turns a PDF into a lecture, and the lecture into something you remember.** An AI teacher explains each page aloud while the part it is talking about lights up. Read it instead when you are in a hurry, test yourself, and get back only what you missed.
 
 ![A mind map with one branch lit up, next to the spoken explanation](docs/player.png)
 
@@ -8,19 +8,28 @@ It also works on pages that are only pictures, such as mind maps and scans. The 
 
 ## What it does
 
-- **Explains, not just reads.** Each page becomes a few short steps that say what a point means and why it matters for an exam.
-- **Points exactly.** The lines being explained light up, and the captions follow the voice.
-- **Two paces.** Quick gives the main points of a page in a minute or two. Full covers everything worth learning.
-- **Separates its own knowledge from your notes.** Anything the AI adds is shown under "Not in the PDF". Figures that are not in the lines it points to are flagged.
-- **Keeps what you choose.** One key highlights or clips a step. Drag over any part of the page to clip it with its picture.
-- **Brings it back.** Cards return after growing gaps, and each one can show the exact spot it came from.
-- **Downloads as notes or a full study guide.** Export prepared pages as Markdown notes, or a complete **Study Guide** including your highlights, flashcards, and tutor Q&A log.
-- **Builds the whole PDF in the background.** Every page is explained, recorded and stored lazily, with completion kept on each document — then it plays instantly, anytime, even offline.
-- **Interactive Ask the Tutor.** Ask follow-up doubts on any page right beside the lecture (with quick-prompt chips like *Explain this simpler*, *Prelims trap?*, *Mains angle*). Conversations persist in SQLite, and any answer can be saved as a flashcard in one click.
-- **Practice Quizzes.** Generate UPSC-style multiple-choice quizzes for any page using your free teacher model. Quizzes are cached offline, scored instantly with explanations, logged to your stats, and any question can be saved as a card.
-- **Captain's Voyage Log.** Track your daily study streak, today's activity, cards due, mastered cards, average quiz score, and a 7-day activity spark chart right in the library.
-- **Pirates of the Caribbean Theme.** Midnight sea & brass compass gold palette, serif nautical headings, custom compass emblem, tabbed tutor sidebar, and filterable **Treasure Chest** revision screen (`All`, `Due`, `Prelims`, `Mains`, `Both` + live search).
-- **Costs nothing extra.** It uses the AI account you are already signed in to, and refuses paid API use. The free engines cannot even be given a paid model. See [docs/UPGRADE_OPTIONS.md](docs/UPGRADE_OPTIONS.md) (or click **Free vs Paid** in the app) for optional paid alternatives.
+**Go through a PDF**
+
+- **Listen.** Each page becomes a few short steps, spoken and captioned. The lines being explained light up.
+- **Read.** The whole explanation of a page at once, with the light following where you are. The fastest way through.
+- **Two paces.** Quick gives the main points of a page. Full covers everything worth learning.
+- **Ask** about the page beside the lecture. Answers stay stored and can become cards.
+
+**Make it stay**
+
+- **Test me.** Every lecture step comes with a question. Answer from memory, for a page, a range or the whole PDF. Only what you miss becomes a card.
+- **Cheat sheet.** Every fact worth remembering from a PDF on one page. Hide the figures and recall them one by one, or print it.
+- **Revise.** Cards come back after growing gaps. New ones arrive a few a day, so a big PDF does not bury you.
+- **Exam questions.** The teacher writes UPSC-style multiple-choice questions about a page.
+- **Highlight** or keep any step with one key, or drag over any part of a page.
+
+**Find it again**
+
+- **Search** every PDF with `Ctrl K`: lectures, cards and the pages themselves. A result opens at the exact step.
+
+![Reading: the explanation of a page beside it](docs/read.png)
+
+Anything the AI adds is shown under "Not in the PDF". Figures that are not in the lines it points to are flagged. It uses accounts you already have or free models, and refuses paid ones.
 
 ## Start
 
@@ -60,10 +69,11 @@ cd StarkRapidStudy
 
 The first start downloads about 150 MB of Python packages, which take up 420 MB. The app then opens at http://127.0.0.1:8460. Add a PDF, choose the pages and the pace, and press **Start lecture**. The first page takes up to a minute. After that, two pages are always prepared ahead.
 
-### Build the whole lecture, then watch anytime
+### Prepare a whole PDF
 
-Pressing **Start lecture** prepares lazily: the page you watch and the next two. **Build all** (on a document row, or **Build whole lecture in background** on the setup screen) instead works through your whole chosen range page by page in the background — explaining and recording each one — and stores everything as it goes. Every document row keeps its completion status from the moment of upload (`7 of 40 pages prepared (18%)`), in both paces, and it survives closing the app: a build interrupted by a restart, a limit, or Stop simply resumes from the first missing page. Prepared pages play instantly, with voice, at any time — no connection or teacher needed.
+A lecture is prepared as you go: the page you are on and the next two. **Prepare every page** does the whole range in the background and stores each page as it is finished. Those pages then open at once, without internet or a teacher.
 
+Closing the app loses nothing: it goes on with the first missing page next time. When a teacher reaches its limit, the app tries again by itself every 30 minutes, or you choose another teacher on the spot.
 
 ### Pin it to the Ubuntu dock
 
@@ -83,24 +93,23 @@ Lectures offer two voices, chosen per document (setup screen, or the Voice menu 
 
 | In a lecture | |
 |---|---|
-| `Space` | Play or pause |
+| `Space` | Play or pause. When reading: next step |
 | `←` `→` | Previous or next step |
 | `Shift` + `←` `→` | Previous or next page |
-| `R` | Repeat the step |
+| `V` | Listen or read |
+| `P` | All pages, with what you have studied |
 | `H` | Highlight the step, or take the highlight away |
-| `C` | Clip the step as a card. Again to change the card |
+| `C` | Keep the step as a card. Again to change the card |
 | `Z` | Zoom in and follow the lecture |
-| `M` | Mute |
+| `R` `L` | Repeat the step, or repeat it again and again |
 | `[` `]` `0` | Slower, faster, normal speed (0.5× to 3×) |
-| `L` | Repeat this step forever |
-| `T` | Hide or show the side panel |
-| `F` | Full screen |
-| `+` `-` | Bigger or smaller captions |
+| `M` | Mute |
+| `T` `F` | Side panel, full screen |
+| `+` `-` | Bigger or smaller text |
+| `Ctrl` + `K` | Search every PDF, on any screen |
 | `?` | Show all keys |
 
-Click any part of the page to jump to where it is explained.
-
-The **Options** menu in the player header holds the quieter choices: volume, how strongly the rest of the page is dimmed, caption size, repeating a step, and pausing at the end of each page instead of turning it automatically. All of them are remembered. The side panel lists every step on the page so you can jump straight to one, and **Notes** downloads everything prepared so far.
+Click any part of the page to jump to where it is explained. The options button at the top right holds pace, teacher, voice, theme, darkness around the explained part, volume and text size.
 
 | In revision | |
 |---|---|
@@ -108,11 +117,19 @@ The **Options** menu in the player header holds the quieter choices: volume, how
 | `1` to `4` | Again, Hard, Good, Easy |
 | `P` | Show where the card comes from |
 
+In Test me, `1` means you missed it and `2` that you knew it.
+
+## Themes
+
+**Voyage** (deep sea and brass, the default), **Night** and **Light**. Choose one with the button at the top right.
+
+![The library in the Voyage theme](docs/library.png)
+
 ## Revision
 
 ![The revision screen with three cards and a highlight](docs/revision.png)
 
-Cards follow the same timing rules as [StarkStudy](https://github.com/prateekstark/StarkStudy), a flashcard app for the phone. Forgotten cards come back in the same session.
+Cards follow the same timing rules as [StarkStudy](https://github.com/prateekstark/StarkStudy), a flashcard app for the phone. Forgotten cards come back in the same session. At most 20 new cards arrive a day; change the number at the bottom of the Revise screen.
 
 To take cards to the phone, choose a subject under **Take cards to StarkStudy** and put the file in that project's `content/incoming/` folder. Then run `node scripts/build-pack.mjs` there. StarkStudy's repository is public, so do not push cards made from material you may not share.
 
@@ -148,6 +165,8 @@ AI models are poor at saying *where* something is on a page. So the app finds ev
 | `app/lecture.py` | The shape of a lecture, and the checks on an answer |
 | `app/voice.py` | Writes out figures such as `₹2,76,831 crore` and records speech |
 | `app/prepare.py` | Prepares pages in the background |
+| `app/study.py` | Cheat sheet, Test me and search, all from stored lectures |
+| `app/tutor.py` | Questions to the teacher, and exam questions |
 | `app/clips.py`, `app/srs.py` | Cards, and when they come back |
 | `app/store.py` | Everything that is saved, in SQLite |
 | `app/server.py` | The web app |
@@ -164,4 +183,4 @@ AI models are poor at saying *where* something is on a page. So the app finds ev
 PYTHONPATH= uv run pytest
 ```
 
-Over 100 tests use a pretend teacher and voice, so they need no account. `PYTHONPATH=` keeps out packages that other software, such as ROS, adds for a different Python version.
+More than 150 tests use a pretend teacher and voice, so they need no account. `tests/test_screens.py` opens every screen in a real Chrome and uses it; without Chrome those tests are skipped. `PYTHONPATH=` keeps out packages that other software, such as ROS, adds for a different Python version.

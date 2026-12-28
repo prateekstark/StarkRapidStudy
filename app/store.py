@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -65,11 +66,25 @@ CREATE TABLE IF NOT EXISTS study_log (
     day TEXT PRIMARY KEY, pages INTEGER NOT NULL DEFAULT 0, cards INTEGER NOT NULL DEFAULT 0,
     quizzes INTEGER NOT NULL DEFAULT 0, questions INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS studied (
+    doc TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, page INTEGER NOT NULL, day TEXT NOT NULL,
+    PRIMARY KEY (doc, page)
+);
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS highlights_by_page ON highlights (doc, page);
 CREATE INDEX IF NOT EXISTS cards_by_page ON cards (doc, page);
 CREATE INDEX IF NOT EXISTS tutor_by_page ON tutor_messages (doc, page, created);
 """
 _LINES = TypeAdapter(list[Line])
+NEW_PER_DAY = 20
+
+
+@lru_cache(maxsize=2048)
+def _read_page(text: str) -> Page:
+    """Checking a stored lecture takes a while and whole documents are read often. Treat the result as read-only."""
+    return Page.model_validate_json(text)
+
+
 EDITABLE = {"name", "first", "last", "engine", "model", "voice", "effort", "mode", "page", "step", "started", "opened"}
 
 
@@ -159,7 +174,7 @@ class Store:
         rows = self._read(
             "SELECT json, engine FROM lectures WHERE doc = ? AND page = ? AND mode = ?", doc, page, mode
         )
-        return (Page.model_validate_json(rows[0]["json"]), rows[0]["engine"]) if rows else None
+        return (_read_page(rows[0]["json"]), rows[0]["engine"]) if rows else None
 
     def save_lecture(self, doc: str, page: int, mode: str, engine: str, lecture: Page) -> None:
         self._write(
@@ -221,9 +236,44 @@ class Store:
         self._write("DELETE FROM cards WHERE id = ?", card["id"])
         self.picture(card["doc"], card["id"]).unlink(missing_ok=True)
 
-    def due(self, now: int) -> dict[str, int]:
-        """How many cards are waiting in each document."""
-        return {r["doc"]: r["n"] for r in self._read("SELECT doc, COUNT(*) AS n FROM cards WHERE due <= ? GROUP BY doc", now)}
+    def queue(self, doc: str | None, now: int) -> list[dict]:
+        """Cards to revise now: every card that came back, then new ones up to the daily number.
+
+        Without that number, keeping a whole PDF's cards at once would bury the student.
+        """
+        waiting = self.cards(doc, due=now)
+        new = [c for c in waiting if not c["srs"]]
+        return [c for c in waiting if c["srs"]] + new[: self._new_left()]
+
+    def _new_left(self) -> int:
+        midnight = datetime.datetime.combine(datetime.date.today(), datetime.time()).timestamp() * 1000
+        begun = sum(json.loads(r["srs"])["first"] >= midnight for r in self._read("SELECT srs FROM cards WHERE srs IS NOT NULL"))
+        return max(0, self.new_per_day() - begun)
+
+    def new_per_day(self) -> int:
+        rows = self._read("SELECT value FROM settings WHERE name = 'new_per_day'")
+        return int(rows[0]["value"]) if rows else NEW_PER_DAY
+
+    def set_new_per_day(self, number: int) -> None:
+        self._write("INSERT OR REPLACE INTO settings VALUES ('new_per_day', ?)", str(number))
+
+    # ------------------------------------------------------- pages studied
+    def mark_studied(self, doc: str, page: int) -> None:
+        """Remember that a page was gone through. Counts once a day in the study log."""
+        rows = self._read("SELECT day FROM studied WHERE doc = ? AND page = ?", doc, page)
+        if rows and rows[0]["day"] == self._today():
+            return
+        self._write("INSERT OR REPLACE INTO studied VALUES (?, ?, ?)", doc, page, self._today())
+        self.log_activity(pages=1)
+
+    def studied(self, doc: str) -> set[int]:
+        return {r["page"] for r in self._read(
+            "SELECT s.page FROM studied s JOIN documents d ON d.id = s.doc WHERE s.doc = ? AND s.page BETWEEN d.first AND d.last", doc)}
+
+    def page_texts(self, doc: str) -> list[tuple[int, str]]:
+        """The words found on each page, for searching."""
+        return [(r["page"], " ".join(line["text"] for line in json.loads(r["json"])))
+                for r in self._read("SELECT page, json FROM lines WHERE doc = ? ORDER BY page", doc)]
 
     def finished(self, doc: str) -> int:
         """How many pages have a lecture, in either mode."""
@@ -262,7 +312,7 @@ class Store:
             " WHERE l.doc = ? AND l.mode = ? AND l.page BETWEEN d.first AND d.last ORDER BY l.page",
             doc, mode,
         )
-        return [(r["page"], Page.model_validate_json(r["json"])) for r in rows]
+        return [(r["page"], _read_page(r["json"])) for r in rows]
 
     # ------------------------------------------------------- tutor Q&A
     def tutor_messages(self, doc: str, page: int | None = None) -> list[dict]:
@@ -348,10 +398,10 @@ class Store:
             total = entry["pages"] + entry["cards"] + entry["quizzes"] + entry["questions"]
             week.append({"day": d, "total": total, **{k: entry[k] for k in ("pages", "cards", "quizzes", "questions")}})
 
+        due_n = len(self.queue(None, now_ms))
         with closing(self._open()) as db:
             docs_n = db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
             cards_n = db.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-            due_n = db.execute("SELECT COUNT(*) FROM cards WHERE due <= ?", (now_ms,)).fetchone()[0]
             highlights_n = db.execute("SELECT COUNT(*) FROM highlights").fetchone()[0]
             pages_prepared = db.execute("SELECT COUNT(DISTINCT doc || ':' || page) FROM lectures").fetchone()[0]
             questions_asked = db.execute("SELECT COUNT(*) FROM tutor_messages WHERE role = 'user'").fetchone()[0]

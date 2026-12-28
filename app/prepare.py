@@ -17,6 +17,8 @@ from .store import Store
 
 log = logging.getLogger("rapidstudy")
 AHEAD = 2
+# These end by themselves, so work goes on without the student after so many seconds.
+RETRY = {"limit": 30 * 60, "offline": 60}
 
 
 @dataclass(frozen=True)
@@ -89,8 +91,15 @@ class Preparer:
     def trouble_for(self, doc: str) -> dict | None:
         """Why explaining stopped for this document, if it has (so the library can say so, not just freeze)."""
         with self.change:
-            trouble = self.trouble.get(doc)
-            return dict(trouble) if trouble else None
+            return self._trouble(doc)
+
+    def _trouble(self, doc: str) -> dict | None:
+        found = self.trouble.get(doc)
+        if not found:
+            return None
+        again = found["again"]
+        return {**{k: v for k, v in found.items() if k != "again"},
+                "retry_in": max(0, round(again - time.time())) if again else None}
 
     def status(self, doc: str, page: int, mode: str) -> dict:
         """What is happening with a page that has no lecture yet — including when the worker is busy elsewhere."""
@@ -99,7 +108,7 @@ class Preparer:
             if busy and (busy["doc"], busy["page"], busy["mode"]) == (doc, page, mode):
                 return {"status": "working", "stage": busy["stage"], "seconds": busy["seconds"], "busy": busy}
             if doc in self.trouble:
-                return {"status": "trouble", **self.trouble[doc], "busy": busy}
+                return {"status": "trouble", **self._trouble(doc), "busy": busy}
             return {"status": "waiting", "busy": busy}
 
     # ------------------------------------------------------------ background
@@ -145,6 +154,11 @@ class Preparer:
 
     def _next_job(self) -> tuple[str, int, str] | None:
         """What to explain next: the watched pages first, then whole-lecture builds."""
+        with self.change:
+            now = time.time()
+            for doc in [d for d, t in self.trouble.items() if t["again"] and t["again"] <= now]:
+                log.info("trying again doc=%s", doc)
+                del self.trouble[doc]
         focus = self.focus
         if focus and focus.doc not in self.trouble:
             page = next((p for p in self._wanted(focus)
@@ -185,9 +199,10 @@ class Preparer:
             if not known:
                 log.exception("Page %s could not be explained", page)
             log.warning("explaining stopped doc=%s page=%s mode=%s: %s", doc, page, mode, exc)
+            kind = getattr(exc, "kind", "failed")
             with self.change:
                 self.trouble[doc] = {
-                    "kind": getattr(exc, "kind", "failed"), "page": page,
+                    "kind": kind, "page": page, "again": time.time() + RETRY[kind] if kind in RETRY else None,
                     "engine": (self.store.document(doc) or {}).get("engine", ""),
                     "message": str(exc) if known else "Something went wrong in the app. The terminal shows the details.",
                 }

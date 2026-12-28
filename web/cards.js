@@ -41,7 +41,7 @@ export function showPlace(item, doc) {
   const inLesson = item.page >= doc.first && item.page <= doc.last;
   return ask((close) => [
     h("header", {}, h("h2", {}, `${doc.name}, page ${item.page}`),
-      inLesson && "q" in item && h("a", { class: "button", href: `#/play/${item.doc}/${item.page}/${item.id}`, onclick: () => close(null) }, "Open the lecture here"),
+      inLesson && "q" in item && h("a", { class: "button", href: `#/play/${item.doc}/${item.page}/${item.id ?? `s${item.step}`}`, onclick: () => close(null) }, "Open the lecture here"),
       h("button", { class: "button", type: "button", onclick: () => close(null) }, "Close")),
     h("div", { class: "place" }, h("img", { src: `/api/docs/${item.doc}/pages/${item.page}.png`, alt: `Page ${item.page}` }),
       svg("svg", { viewBox: "0 0 1000 1000", preserveAspectRatio: "none" }, spotlight(item.boxes))),

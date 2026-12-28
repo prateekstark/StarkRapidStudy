@@ -31,6 +31,9 @@ const PATHS = {
   zoom: "M10 3a7 7 0 1 0 4.3 12.5l5.1 5.1 1.4-1.4-5.1-5.1A7 7 0 0 0 10 3zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10zM9 7v2H7v2h2v2h2v-2h2V9h-2V7z",
   expand: "M4 9V4h5v2H6v3zM15 4h5v5h-2V6h-3zM20 15v5h-5v-2h3v-3zM9 20H4v-5h2v3h3z",
   board: "M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm12 2v10h5V7zm-11 0v10h9V7z",
+  more: "M12 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+  settings: "M4 6h9.2a3 3 0 0 1 5.6 0H20v2h-1.2a3 3 0 0 1-5.6 0H4zm0 10h1.2a3 3 0 0 1 5.6 0H20v2h-9.2a3 3 0 0 1-5.6 0H4z",
+  search: "M10 3a7 7 0 1 0 4.3 12.5l5.1 5.1 1.4-1.4-5.1-5.1A7 7 0 0 0 10 3zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10z",
   muted: "M4 9v6h4l5 5V4L8 9zM21 9.4 19.6 8 17.5 10.1 15.4 8 14 9.4l2.1 2.1L14 13.6l1.4 1.4 2.1-2.1 2.1 2.1 1.4-1.4-2.1-2.1z",
 };
 
@@ -55,14 +58,47 @@ export function spoken(seconds) {
   return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")} min`;
 }
 
+export const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
+
+/** Remembered on this computer. */
+export const saved = {
+  get: (name, other) => localStorage.getItem(`rapidstudy.${name}`) ?? other,
+  set: (name, value) => localStorage.setItem(`rapidstudy.${name}`, value),
+};
+
+/** A button that opens a small panel. Choosing a link or button in it closes it again. */
+export function menu(label, title, items) {
+  const el = h("details", { class: "menu" },
+    h("summary", { class: typeof label === "string" ? "button plain" : "icon", title, "aria-label": title }, label),
+    h("div", { class: "menu-panel", onclick: (event) => {
+      if (event.target.closest(".menu-panel > a, .menu-panel > button:not([data-stay])")) el.open = false;
+    } }, items));
+  return el;
+}
+addEventListener("click", (event) => {
+  for (const open of document.querySelectorAll("details.menu[open]")) if (!open.contains(event.target)) open.open = false;
+});
+addEventListener("keydown", (event) => {
+  const open = event.key === "Escape" && document.querySelector("details.menu[open]");
+  if (open) { open.open = false; open.querySelector("summary").focus(); event.stopImmediatePropagation(); }
+}, true);
+
+/** A row of buttons of which one is chosen. */
+export function choices(label, options, chosen, action) {
+  const el = h("div", { class: "switch", role: "group", "aria-label": label }, options.map(([value, text]) =>
+    h("button", { type: "button", "aria-pressed": String(value === chosen), "data-value": value, onclick: () => { el.choose(value); action(value); } }, text)));
+  el.choose = (value) => { for (const b of el.children) b.setAttribute("aria-pressed", String(b.dataset.value === value)); };
+  return el;
+}
+
 /** A button that deletes something. The first click only asks. */
-export function removeButton(question, action) {
+export function removeButton(question, action, label = "Remove") {
   let timer = 0;
-  const el = h("button", { class: "button plain", type: "button", onclick: () => {
-    if (timer) { clearTimeout(timer); timer = 0; el.textContent = "Remove"; action(); return; }
+  const el = h("button", { class: "button plain", type: "button", "data-stay": "yes", onclick: () => {
+    if (timer) { clearTimeout(timer); timer = 0; el.textContent = label; action(); return; }
     el.textContent = question;
-    timer = setTimeout(() => { timer = 0; el.textContent = "Remove"; }, 4000);
-  } }, "Remove");
+    timer = setTimeout(() => { timer = 0; el.textContent = label; }, 4000);
+  } }, label);
   return el;
 }
 
