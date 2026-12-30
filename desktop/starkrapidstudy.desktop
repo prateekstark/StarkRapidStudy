@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=StarkRapidStudy
+GenericName=PDF Lectures
+Comment=Turns a PDF into a narrated lecture, with a locked study session
+Exec=starkrapidstudy
+Icon=com.stark.StarkRapidStudy
+Terminal=false
+Categories=Education;
+Keywords=pdf;lecture;study;flashcards;tts;
+StartupNotify=true
+StartupWMClass=com.stark.StarkRapidStudy

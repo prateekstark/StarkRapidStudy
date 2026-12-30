@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import os
 import re
@@ -312,6 +313,11 @@ def create_app(data: Path, port: int = 8460) -> FastAPI:
 
         threading.Timer(0.4, do_restart).start()  # answer first, then go
         return {"status": "restarting"}
+
+    @app.get("/api/alive")
+    def alive():
+        """Lets the desktop app and a second start tell this server from another program on the port."""
+        return {"app": "StarkRapidStudy"}
 
     @app.get("/api/engines")
     def list_engines():
@@ -762,6 +768,23 @@ def free_port(first: int) -> int:
     raise SystemExit(f"Ports {first} to {first + 19} are all in use.")
 
 
+def claim(data: Path):
+    """The open lock file if no other server uses this data, else None.
+
+    Two servers on the same data would both prepare the same pages, and use up the teacher's limit twice.
+    The file holds the port of the server, for the desktop app and for a second start.
+    """
+    data.mkdir(parents=True, exist_ok=True)
+    lock = open(data / "server.lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    lock.truncate(0)
+    return lock
+
+
 def main() -> None:
     import uvicorn
 
@@ -773,7 +796,16 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("phonemizer").setLevel(logging.ERROR)  # warns about word counts on every sentence
+    lock = claim(args.data)
+    if not lock:
+        url = f"http://127.0.0.1:{(args.data / 'server.lock').read_text().strip()}"
+        print(f"\n  StarkRapidStudy is already running at {url}\n", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        return
     port = free_port(args.port)
+    lock.write(str(port))
+    lock.flush()
     url = f"http://127.0.0.1:{port}"
     print(f"\n  StarkRapidStudy is running at {url}\n  Press Ctrl+C to stop.\n", flush=True)
     if args.open:

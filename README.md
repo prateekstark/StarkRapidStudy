@@ -75,17 +75,28 @@ A lecture is prepared as you go: the page you are on and the next two. **Prepare
 
 Closing the app loses nothing: it goes on with the first missing page next time. When a teacher reaches its limit, the app tries again by itself every 30 minutes, or you choose another teacher on the spot.
 
-### Pin it to the Ubuntu dock
+### Install it as an Ubuntu app
 
 ```bash
 ./scripts/install-desktop.sh
 ```
 
-This installs a launcher and a desktop entry and pins **StarkRapidStudy** to the GNOME dock. After that, clicking the dock icon is all it takes: the launcher starts the local server only if it is not already running (its log is kept in `~/.local/state/starkrapidstudy/server.log`), then opens the app in its own Chrome window with no tabs or browser chrome. No terminal and no `./run.sh` needed. To remove it, delete `~/.local/bin/starkrapidstudy` and `~/.local/share/applications/com.stark.StarkRapidStudy.desktop` and unpin it from the dock.
+This builds `dist/starkrapidstudy_1.0.0_all.deb`, installs it with `apt` (it asks for your password), and pins **StarkRapidStudy** to the dock. The app has its own window and needs no browser or terminal. Lectures you made from this folder stay in `data/`, and the installed app uses the same ones. Run the script again after changing the code.
+
+**Lock me in** locks the computer to StarkRapidStudy for 25 to 180 minutes. The app then runs alone on its own virtual terminal, inside the [cage](https://github.com/cage-kiosk/cage) kiosk compositor. Your desktop keeps running, out of reach, until the time is up or you type the sentence to leave early. Restarting the computer always ends a locked session.
+
+| | |
+|---|---|
+| Lectures, cards and Python packages | `~/.local/share/starkrapidstudy/` |
+| Server log | `~/.local/state/starkrapidstudy/server.log` |
+| Stop preparing lectures | `starkrapidstudy --stop` (closing the window does not stop it) |
+| Remove the app | `sudo apt remove starkrapidstudy` (your lectures stay) |
+
+It needs Ubuntu with systemd, and `uv`. The package holds no PDFs, lectures or keys.
 
 ### Voice
 
-Speech is made on your own computer by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), through a separate project called StarkTTS. The app looks for it in the folder next to this one, or wherever `STARKTTS_DIR` points. StarkTTS is not published yet. Without it, lectures play as timed captions with no sound.
+Speech is made on your own computer by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), through a separate project called StarkTTS. The app looks for it in the folder next to this one, or wherever `STARKTTS_DIR` points. The installed app looks in `~/.local/share/starkrapidstudy/StarkTTS`, which the install script links for you. StarkTTS is not published yet. Without it, lectures play as timed captions with no sound.
 
 Lectures offer two voices, chosen per document (setup screen, or the Voice menu in the player): **Heart**, a warm expressive female voice, and **Michael**, a warm conversational male — the two that sounded most natural, closest in character to ChatGPT's Sol. Both use flowing delivery: sentences are grouped so intonation carries across them (isolating every sentence, or slowing the voice down, both sounded robotic when tested), at Kokoro's natural speed with breathing pauses between thought groups. Recordings are keyed by voice and delivery version: switching voice re-records the not-yet-played pages in the new voice and leaves the rest playable. `STARKTTS_VOICE` can name any other Kokoro voice as the default for new documents.
 
@@ -172,6 +183,7 @@ AI models are poor at saying *where* something is on a page. So the app finds ev
 | `app/server.py` | The web app |
 | `app/prompts/` | How the teacher teaches, in plain text |
 | `web/` | The screens, in plain JavaScript with nothing to build |
+| `desktop/` | The Ubuntu window, the locked session and the package |
 
 **To change how it teaches,** edit [app/prompts/teacher.md](app/prompts/teacher.md). It is written for the Indian civil services exam (UPSC). The change applies to pages that have not been explained yet.
 

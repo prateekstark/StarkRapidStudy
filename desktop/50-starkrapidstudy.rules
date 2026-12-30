@@ -1,0 +1,13 @@
+// Lets the person at the computer start their own locked session without a password.
+// Start only: it does not allow stopping it, or touching any other service.
+polkit.addRule(function (action, subject) {
+  if (
+    action.id === 'org.freedesktop.systemd1.manage-units' &&
+    action.lookup('verb') === 'start' &&
+    action.lookup('unit') === 'starkrapidstudy-lock@' + subject.user + '.service' &&
+    subject.local &&
+    subject.active
+  ) {
+    return polkit.Result.YES;
+  }
+});

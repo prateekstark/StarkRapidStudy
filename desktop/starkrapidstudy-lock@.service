@@ -1,0 +1,29 @@
+# Runs StarkRapidStudy alone on virtual terminal 8 for the user named in the instance.
+# cage is started without -s, so Ctrl+Alt+F-keys do not switch away.
+[Unit]
+Description=StarkRapidStudy locked session for %i
+After=systemd-user-sessions.service dbus.socket systemd-logind.service
+Conflicts=getty@tty8.service
+After=getty@tty8.service
+
+[Service]
+Type=simple
+User=%i
+PAMName=starkrapidstudy-lock
+TTYPath=/dev/tty8
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+RuntimeDirectory=starkrapidstudy-lock
+Environment=XDG_SESSION_TYPE=wayland
+ExecStartPre=+/bin/sh -c 'cat /sys/class/tty/tty0/active > /run/starkrapidstudy-lock/previous; chvt 8'
+ExecStart=/usr/bin/cage -m last -- /usr/bin/starkrapidstudy --locked
+ExecStopPost=-/usr/bin/starkrapidstudy --restore
+ExecStopPost=+/bin/sh -c 'vt=$$(cat /run/starkrapidstudy-lock/previous); chvt "$${vt#tty}"'
+# Safety net if the app hangs: the longest session is 180 minutes.
+RuntimeMaxSec=185min
+TimeoutStopSec=10
+Restart=no
